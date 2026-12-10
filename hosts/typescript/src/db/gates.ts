@@ -57,7 +57,34 @@ export interface DbGatesOptions extends StepSchedulerOptions {
   readonly weightSettleMs?: number;
   /** Real ms a wait-for cycle may persist (the server is breaking a deadlock) before it counts as stuck (default 250; MySQL breaks a cycle in under 5 ms, spike S6). */
   readonly deadlockGraceMs?: number;
+  /**
+   * Real ms a parked statement is held while a lock wait exists, counted from the last observed
+   * change of the wait-for edges or of the set of waiting statements (default 0: no hold).
+   * PostgreSQL checks for a deadlock on a wall-clock timer (`deadlock_timeout`). The hold gives
+   * the earlier waiters time to run that check before the next release can close the cycle, so
+   * the server picks the same victim, the closer, on a replay (spike 09). It is in the host
+   * (Ring 3), because only the gates choose when the next statement goes to the server.
+   *
+   * A wait graph that keeps changing would hold a statement for ever, so the hold has one deadline
+   * of `ioDeadlineMs` from the first time it blocks a release: past it, settle reports no-quiet.
+   * With a wait-for cycle at the deadline, the deadline moves one time, `deadlockGraceMs` later.
+   */
+  readonly lockSettleMs?: number;
 }
+
+/** The real time and timers the gates run on. Only `DbGatesCore` takes one. */
+export interface GatesClock {
+  /** Real ms, from any fixed start. */
+  now(): number;
+  setTimeout(run: () => void, ms: number): unknown;
+  clearTimeout(timer: unknown): void;
+}
+
+const rawClock: GatesClock = {
+  now: raw.dateNow,
+  setTimeout: (run, ms) => raw.setTimeout(run, ms),
+  clearTimeout: (timer) => raw.clearTimeout(timer as ReturnType<typeof raw.setTimeout>),
+};
 
 /** One `takeEvents` entry: a statement or gate the gates released, saw waiting, or ended. */
 export interface DbGateEvent {
@@ -86,6 +113,10 @@ interface GatedItem {
   sentAt: number;
   /** When the probe first reported this statement waiting, or null when it is not waiting. */
   waitingSince: number | null;
+  /** When `lockSettleMs` first held this parked statement back since the last release, or null. */
+  heldSince: number | null;
+  /** Whether a cycle moved the deadline of that hold. */
+  holdExtended: boolean;
 }
 
 interface ConnState {
@@ -129,12 +160,10 @@ function byDefaultId(a: GatedItem, b: GatedItem): number {
 }
 
 /**
- * Orders an app's database statements, one at a time per connection, following tear's schedule on
- * the `db` stream. Register each physical connection with `connection`; the adapter hands every
- * command it would send to `GatedConnection.submit`. Statements and `reached` gates that are
- * ready to run are choice points, released one per `StepScheduler.pick`.
+ * `DbGates` with its clock as an argument, so that a test of the gates can pass one it advances.
+ * Apps use `DbGates`; `@tear/host/db` does not export this class.
  */
-export class DbGates implements HostScheduler {
+export class DbGatesCore implements HostScheduler {
   readonly stream = "db" as const;
   private readonly steps: StepScheduler;
   private readonly dialect: SqlDialect;
@@ -143,6 +172,8 @@ export class DbGates implements HostScheduler {
   private readonly pollMs: number;
   private readonly weightSettleMs: number;
   private readonly deadlockGraceMs: number;
+  private readonly lockSettleMs: number;
+  private readonly clock: GatesClock;
   private readonly taskContext = new AsyncLocalStorage<string>();
   private readonly stallListeners = new Set<(outcome: SchedulerSettle | null) => void>();
   private readonly conns: ConnState[] = [];
@@ -154,7 +185,7 @@ export class DbGates implements HostScheduler {
   private pseudoCount = 0;
   private activity = 0;
   private activityWaiters: Array<() => void> = [];
-  private readonly timerHandles = new Set<ReturnType<typeof raw.setTimeout>>();
+  private readonly timerHandles = new Set<unknown>();
   private driver: Promise<Outcome> | null = null;
   private generation = 0;
   /** Bumped whenever a sent statement completes: a probe result from before then is stale. */
@@ -173,12 +204,16 @@ export class DbGates implements HostScheduler {
   private lastEdges: ReadonlyArray<readonly [string, string]> = [];
   private cycle = false;
   private cycleSince: number | null = null;
+  /** The waits the last snapshot showed, and when `lockSettleMs` last started over. */
+  private lockWaiters: ReadonlySet<GatedItem> = new Set();
+  private lockEdges: ReadonlySet<string> = new Set();
+  private lockChangedAt = 0;
   private tornDown = false;
   private aborted = false;
   private stalled = false;
   private readonly abortListeners = new Set<() => void>();
 
-  constructor(opts: DbGatesOptions = {}) {
+  constructor(opts: DbGatesOptions = {}, clock: GatesClock = rawClock) {
     this.steps = new StepScheduler(opts);
     this.dialect = opts.dialect ?? mysqlDialect;
     this.ioDeadlineMs = opts.ioDeadlineMs ?? defaultIoDeadlineMs(process.env);
@@ -186,6 +221,8 @@ export class DbGates implements HostScheduler {
     this.pollMs = opts.pollMs ?? 2;
     this.weightSettleMs = opts.weightSettleMs ?? 50;
     this.deadlockGraceMs = opts.deadlockGraceMs ?? 250;
+    this.lockSettleMs = opts.lockSettleMs ?? 0;
+    this.clock = clock;
   }
 
   /** Registers a physical connection; names it `c1`, `c2`, … in registration order. */
@@ -229,6 +266,8 @@ export class DbGates implements HostScheduler {
       timedOut: false,
       sentAt: 0,
       waitingSince: null,
+      heldSince: null,
+      holdExtended: false,
       resolveGate: undefined,
       rejectGate: undefined,
     };
@@ -251,7 +290,7 @@ export class DbGates implements HostScheduler {
 
   /** Tracks I/O the gates must wait for before any choice point (a connection handshake). */
   track<T>(key: string, work: PromiseLike<T>): Promise<T> {
-    const tracked: TrackedIo = { key, since: raw.dateNow(), done: false };
+    const tracked: TrackedIo = { key, since: this.clock.now(), done: false };
     this.tracks.add(tracked);
     this.bump();
     const promise = Promise.resolve(work);
@@ -290,6 +329,7 @@ export class DbGates implements HostScheduler {
    */
   pause(): void {
     this.driving = false;
+    this.endHold();
   }
 
   /** Resumes choice points for the request that is driving the step now. */
@@ -494,6 +534,8 @@ export class DbGates implements HostScheduler {
       timedOut: false,
       sentAt: 0,
       waitingSince: null,
+      heldSince: null,
+      holdExtended: false,
     };
     const handle: StatementHandle = {
       done: (error?: string) => this.complete(item, error),
@@ -542,7 +584,7 @@ export class DbGates implements HostScheduler {
   private sendItem(item: GatedItem): void {
     const conn = item.conn;
     item.state = "inflight";
-    item.sentAt = raw.dateNow();
+    item.sentAt = this.clock.now();
     conn.inflight = item;
     if (item.gated) this.emit({ name: "db.release", data: eventData(item) });
     try {
@@ -568,7 +610,7 @@ export class DbGates implements HostScheduler {
     // It also reset every in-flight statement's sentAt, which hid one that never answers from the
     // I/O deadline.
     if (error !== undefined || (item.sql !== undefined && this.dialect.endsTransaction(item.sql))) {
-      const now = raw.dateNow();
+      const now = this.clock.now();
       for (const conn of this.conns) {
         if (conn.inflight === null) continue;
         conn.inflight.waiting = false;
@@ -593,6 +635,7 @@ export class DbGates implements HostScheduler {
 
   /** Releases a parked statement or gate (step 2 of the driver loop). */
   private release(item: GatedItem): void {
+    this.endHold();
     const conn = item.conn;
     if (conn.queue[0] === item) conn.queue.shift();
     else conn.queue.splice(conn.queue.indexOf(item), 1);
@@ -677,7 +720,7 @@ export class DbGates implements HostScheduler {
         if (blocked.length > 0) {
           // Never manufacture a timeout while only observing: a genuine wait is named when its
           // deadline passes, not rewritten to a 1205 the schedule did not choose.
-          const now = raw.dateNow();
+          const now = this.clock.now();
           const overdue = blocked.filter((item) => now - item.sentAt >= this.ioDeadlineMs);
           if (overdue.length > 0) {
             return { kind: "io", pendingIo: overdue.map((item) => this.waitDescription(item)) };
@@ -700,6 +743,15 @@ export class DbGates implements HostScheduler {
         const settle = this.weightSettleRemaining();
         if (settle > 0) {
           await this.waitActivityOr(settle);
+          continue;
+        }
+        const hold = this.lockSettleRemaining();
+        if (hold > 0) {
+          const now = this.clock.now();
+          // `waitQuiet`, which runs before each of these sleeps, checks the deadline that starts here.
+          for (const item of parked) item.heldSince ??= now;
+          // Sleep one poll interval at most, so that a change during the hold is seen when it occurs.
+          await this.waitActivityOr(Math.min(hold, Math.max(1, this.pollMs)));
           continue;
         }
         const chosen = this.steps.pick(parked.map((item) => ({ id: item.id, label: item.label })));
@@ -732,7 +784,7 @@ export class DbGates implements HostScheduler {
       if (!this.driving && !this.observing) return { kind: "paused" };
       const units = this.units();
       const statements = this.inflightStatements().length;
-      const now = raw.dateNow();
+      const now = this.clock.now();
       const overdue = units.filter((unit) => !unit.waiting && now - unit.since >= this.ioDeadlineMs);
       if (overdue.length > 0) return { kind: "io", pendingIo: overdue.map((unit) => unit.label) };
       // A completion since the last probe may have released a lock a statement is still marked
@@ -745,21 +797,25 @@ export class DbGates implements HostScheduler {
       if (statements > 0 && this.waitingStatements().length > 0 && this.completionGen !== this.polledCompletionGen) {
         const out = await this.poll(gen);
         if (out.kind !== "ok") return out;
-        nextPoll = raw.dateNow() + this.pollMs;
+        nextPoll = this.clock.now() + this.pollMs;
         continue;
       }
       if (statements > 0 && now >= nextPoll) {
         const out = await this.poll(gen);
         if (out.kind !== "ok") return out;
-        nextPoll = raw.dateNow() + this.pollMs;
+        nextPoll = this.clock.now() + this.pollMs;
         continue;
       }
+      // After the probes, so that it reads the current waits. Checked here, not at the hold's
+      // sleep: while the waits keep changing, the gates may never become quiet again.
+      const stalled = this.heldTooLong();
+      if (stalled !== null) return { kind: "io", pendingIo: stalled };
       if (units.some((unit) => !unit.waiting)) {
         await this.waitActivityOr(statements === 0 ? this.pollMs : Math.max(0, nextPoll - now));
         continue;
       }
       if (this.cycleBlocked()) {
-        await this.waitActivityOr(Math.max(0, nextPoll - raw.dateNow()));
+        await this.waitActivityOr(Math.max(0, nextPoll - this.clock.now()));
         continue;
       }
       await rawMacrotask();
@@ -804,24 +860,25 @@ export class DbGates implements HostScheduler {
       const was = item.waiting;
       item.waiting = !item.interrupted && serverId !== undefined && waiting.has(serverId);
       if (item.waiting && !was) {
-        item.waitingSince = raw.dateNow();
+        item.waitingSince = this.clock.now();
         this.emit({ name: "db.wait", data: eventData(item) }, conn);
       } else if (!item.waiting) {
         // A wait that ended (an autocommit statement or a DDL may have released its lock): the
         // statement runs again and gets a fresh I/O deadline from now.
-        if (was) item.sentAt = raw.dateNow();
+        if (was) item.sentAt = this.clock.now();
         item.waitingSince = null;
       }
     }
+    if (this.lockSettleMs > 0) this.noteWaitGraph(edges);
     this.lastEdges = edges;
     this.cycle = hasCycle(edges);
     if (!this.cycle) this.cycleSince = null;
-    else if (this.cycleSince === null) this.cycleSince = raw.dateNow();
+    else if (this.cycleSince === null) this.cycleSince = this.clock.now();
     return { kind: "ok" };
   }
 
   private cycleBlocked(): boolean {
-    return this.cycle && this.cycleSince !== null && raw.dateNow() - this.cycleSince < this.deadlockGraceMs;
+    return this.cycle && this.cycleSince !== null && this.clock.now() - this.cycleSince < this.deadlockGraceMs;
   }
 
   /**
@@ -835,8 +892,60 @@ export class DbGates implements HostScheduler {
     if (waiting.length < 2) return 0;
     let newest = -Infinity;
     for (const item of waiting) newest = Math.max(newest, item.waitingSince ?? item.sentAt);
-    const age = raw.dateNow() - newest;
+    const age = this.clock.now() - newest;
     return age >= this.weightSettleMs ? 0 : this.weightSettleMs - age;
+  }
+
+  /**
+   * Starts the settle time over when a snapshot shows other waits than the one before. The
+   * statements themselves are compared, not their `waiting` flags: a transaction end clears every
+   * flag, and the same waits seen again are no change.
+   */
+  private noteWaitGraph(edges: ReadonlyArray<readonly [string, string]>): void {
+    const waiters = new Set(this.waitingStatements());
+    const members = new Set(edges.map((edge) => JSON.stringify(edge)));
+    if (sameMembers(waiters, this.lockWaiters) && sameMembers(members, this.lockEdges)) return;
+    this.lockWaiters = waiters;
+    this.lockEdges = members;
+    this.lockChangedAt = this.clock.now();
+  }
+
+  /** How long a parked statement must still be held while a statement waits on a lock. */
+  private lockSettleRemaining(): number {
+    if (this.lockSettleMs <= 0 || this.waitingStatements().length === 0) return 0;
+    return Math.max(0, this.lockChangedAt + this.lockSettleMs - this.clock.now());
+  }
+
+  /**
+   * The no-quiet report for parked statements that `lockSettleMs` has held for `ioDeadlineMs`, or
+   * null. It is no stall when the hold no longer applies: no statement waits, or the wait graph
+   * stopped changing. A statement that runs again then has its own I/O deadline.
+   */
+  private heldTooLong(): string[] | null {
+    if (this.lockSettleRemaining() <= 0) return null;
+    const now = this.clock.now();
+    const held = this.parkedItems().filter((item) => {
+      if (item.heldSince === null) return false;
+      const deadline = item.heldSince + this.ioDeadlineMs;
+      if (now < deadline) return false;
+      // The server may be breaking this cycle. One extension, counted from the deadline and not
+      // from the cycle's start, which any transaction end clears: no later event moves it.
+      if (this.cycle) item.holdExtended = true;
+      return now >= deadline + (item.holdExtended ? this.deadlockGraceMs : 0);
+    });
+    if (held.length === 0) return null;
+    const blockers = this.inflightStatements()
+      .map((item) => (item.waiting ? this.waitDescription(item) : `${item.label} is in flight`))
+      .join("; ");
+    return held.map((item) => `${item.label} is held by lockSettleMs while the lock waits keep changing: ${blockers}`);
+  }
+
+  private endHold(): void {
+    if (this.lockSettleMs <= 0) return;
+    for (const item of this.parkedItems()) {
+      item.heldSince = null;
+      item.holdExtended = false;
+    }
   }
 
   /** Step 3: every sent statement waits on a lock and nothing is runnable. */
@@ -858,7 +967,7 @@ export class DbGates implements HostScheduler {
     victim.interrupted = true;
     victim.waiting = false;
     victim.waitingSince = null;
-    victim.sentAt = raw.dateNow();
+    victim.sentAt = this.clock.now();
     this.cycle = false;
     this.cycleSince = null;
     this.lastEdges = [];
@@ -927,10 +1036,10 @@ export class DbGates implements HostScheduler {
         if (settled) return;
         settled = true;
         this.timerHandles.delete(timer);
-        raw.clearTimeout(timer);
+        this.clock.clearTimeout(timer);
         resolve();
       };
-      const timer = raw.setTimeout(finish, ms);
+      const timer = this.clock.setTimeout(finish, ms);
       this.timerHandles.add(timer);
       this.activityWaiters.push(finish);
     });
@@ -939,7 +1048,7 @@ export class DbGates implements HostScheduler {
   private clearTimers(): void {
     const waiters = this.activityWaiters;
     this.activityWaiters = [];
-    for (const timer of this.timerHandles) raw.clearTimeout(timer);
+    for (const timer of this.timerHandles) this.clock.clearTimeout(timer);
     this.timerHandles.clear();
     for (const wake of waiters) wake();
   }
@@ -970,6 +1079,18 @@ export class DbGates implements HostScheduler {
   }
 }
 
+/**
+ * Orders an app's database statements, one at a time per connection, following tear's schedule on
+ * the `db` stream. Register each physical connection with `connection`; the adapter hands every
+ * command it would send to `GatedConnection.submit`. Statements and `reached` gates that are
+ * ready to run are choice points, released one per `StepScheduler.pick`.
+ */
+export class DbGates extends DbGatesCore {
+  constructor(options?: DbGatesOptions) {
+    super(options);
+  }
+}
+
 /** Makes a `DbGates`; sugar for `new DbGates(opts)`. */
 export function dbGates(opts: DbGatesOptions = {}): DbGates {
   return new DbGates(opts);
@@ -997,6 +1118,12 @@ function eventData(item: GatedItem): DbGateEvent["data"] {
 
 function teardownSettle(): SchedulerSettle {
   return { settled: false, reason: "teardown", pendingIo: [], nextTimerNs: null };
+}
+
+function sameMembers<T>(a: ReadonlySet<T>, b: ReadonlySet<T>): boolean {
+  if (a.size !== b.size) return false;
+  for (const member of a) if (!b.has(member)) return false;
+  return true;
 }
 
 /** Whether the wait-for edges contain a cycle (a deadlock the server is about to break). */
