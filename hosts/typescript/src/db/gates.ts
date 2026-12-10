@@ -785,9 +785,6 @@ export class DbGates implements HostScheduler {
       const now = this.clock.now();
       const overdue = units.filter((unit) => !unit.waiting && now - unit.since >= this.ioDeadlineMs);
       if (overdue.length > 0) return { kind: "io", pendingIo: overdue.map((unit) => unit.label) };
-      // Checked here too: while the waits keep changing, the gates may never become quiet again.
-      const stalled = this.heldTooLong();
-      if (stalled !== null) return { kind: "io", pendingIo: stalled };
       // A completion since the last probe may have released a lock a statement is still marked
       // waiting on: an autocommit or multi-statement COMMIT, a DDL, `SET autocommit = 1`, a
       // RESET, a released user lock. Quiet, a release or a timeout must not rest on the old
@@ -807,6 +804,10 @@ export class DbGates implements HostScheduler {
         nextPoll = this.clock.now() + this.pollMs;
         continue;
       }
+      // After the probes, so that it reads the current waits. Checked here, not at the hold's
+      // sleep: while the waits keep changing, the gates may never become quiet again.
+      const stalled = this.heldTooLong();
+      if (stalled !== null) return { kind: "io", pendingIo: stalled };
       if (units.some((unit) => !unit.waiting)) {
         await this.waitActivityOr(statements === 0 ? this.pollMs : Math.max(0, nextPoll - now));
         continue;
@@ -915,12 +916,12 @@ export class DbGates implements HostScheduler {
 
   /**
    * The no-quiet report for parked statements that `lockSettleMs` has held for `ioDeadlineMs`, or
-   * null. A wait graph that has stopped changing is no stall: the hold ends by itself.
+   * null. It is no stall when the hold no longer applies: no statement waits, or the wait graph
+   * stopped changing. A statement that runs again then has its own I/O deadline.
    */
   private heldTooLong(): string[] | null {
-    if (this.lockSettleMs <= 0) return null;
+    if (this.lockSettleRemaining() <= 0) return null;
     const now = this.clock.now();
-    if (now - this.lockChangedAt >= this.lockSettleMs) return null;
     const held = this.parkedItems().filter((item) => item.heldSince !== null && now - item.heldSince >= this.ioDeadlineMs);
     if (held.length === 0) return null;
     const blockers = this.inflightStatements()

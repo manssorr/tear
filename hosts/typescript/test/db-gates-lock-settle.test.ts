@@ -10,12 +10,14 @@ import type { GatedConnection, LockProbe, StatementHandle } from "../src/db/type
  */
 
 const SETTLE = 60;
+const GRACE = 30;
 const ROUNDS = 20;
 const TIMEOUT = { timeout: 30_000 };
 /** Real macrotasks per fake millisecond: more than the gates need to poll and declare quiet. */
 const TURNS = 25;
 
 type Edge = readonly [string, string];
+
 
 /** A clock that moves only when the test calls `to`. Its timers fire in fake time. */
 function fakeClock() {
@@ -96,7 +98,7 @@ interface Sent {
 /** Connections on one scripted probe and one fake clock; each is named by its server id. */
 function trial(opts: DbGatesOptions) {
   const clock = fakeClock();
-  const gates = new DbGates({ pollMs: 1, ioDeadlineMs: 1_000, deadlockGraceMs: 30, weightSettleMs: 0, clock: clock.clock, ...opts });
+  const gates = new DbGates({ pollMs: 1, ioDeadlineMs: 1_000, deadlockGraceMs: GRACE, weightSettleMs: 0, clock: clock.clock, ...opts });
   gates.begin(undefined);
   const lock = scriptedProbe(clock);
   const open = (serverId: string): GatedConnection => gates.connection({ serverId: () => serverId, probe: lock.probe });
@@ -131,6 +133,25 @@ function trial(opts: DbGatesOptions) {
 type Trial = ReturnType<typeof trial>;
 
 const BUDGET = 150;
+
+/** `a` waits and `b` is held, from `first`. The hold's deadline is `first + BUDGET`. */
+async function startHold(t: Trial) {
+  t.open("d");
+  const waiter = t.submit(t.a);
+  const parked = t.submit(t.b);
+  await t.clock.to(t.clock.now());
+  const first = await t.show(["a"], [["a", "c"]]);
+  return { waiter, parked, first, deadline: first + BUDGET, settle: settling(t) };
+}
+
+/** Moves to `end` while the one waiter changes its blocker every 10 ms, so the hold goes on. */
+async function churn(t: Trial, first: number, end: number): Promise<void> {
+  for (let time = first + 10; time < end; time += 10) {
+    await t.clock.to(time);
+    t.lock.report(["a"], [["a", (time - first) % 20 === 0 ? "c" : "d"]]);
+  }
+  await t.clock.to(end);
+}
 
 /** What `settle` has returned so far, so that a settle that never returns fails and does not hang. */
 function settling(t: Trial) {
@@ -410,6 +431,39 @@ describe("DbGates lockSettleMs", () => {
         const moved = t.lock.seenAt(graph);
         await expectSentAt(t, parked, moved + SETTLE);
         expect(settle.outcome?.settled).not.toBe(false);
+      }),
+    TIMEOUT,
+  );
+
+  test(
+    "no stall when the last wait ended just before the deadline of the hold",
+    () =>
+      // Catches: the stall is reported for a recent graph change although no statement waits
+      inRounds({ lockSettleMs: SETTLE, ioDeadlineMs: BUDGET }, async (t) => {
+        const { first, deadline, settle } = await startHold(t);
+        await churn(t, first, deadline - 5);
+        const ended = await t.show([]);
+        await t.clock.to(deadline + 20);
+        expect(settle.outcome).toBeUndefined();
+        // The statement that runs again has its own I/O deadline, from the end of its wait.
+        await t.clock.to(ended + BUDGET - 1);
+        expect(settle.outcome).toBeUndefined();
+        await t.clock.to(ended + BUDGET);
+        expect(settle.outcome).toMatchObject({ reason: "io", pendingIo: ["c1: SELECT k FOR UPDATE"] });
+      }),
+    TIMEOUT,
+  );
+
+  test(
+    "a due probe runs before the deadline of the hold is checked",
+    () =>
+      // Catches: the deadline is checked against the graph of the poll before
+      inRounds({ lockSettleMs: SETTLE, ioDeadlineMs: BUDGET }, async (t) => {
+        const { first, deadline, settle } = await startHold(t);
+        await churn(t, first, deadline - 1);
+        t.lock.report([]);
+        await t.clock.to(deadline);
+        expect(settle.outcome).toBeUndefined();
       }),
     TIMEOUT,
   );
