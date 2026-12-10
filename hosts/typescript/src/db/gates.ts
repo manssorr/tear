@@ -64,6 +64,9 @@ export interface DbGatesOptions extends StepSchedulerOptions {
    * the earlier waiters time to run that check before the next release can close the cycle, so
    * the server picks the same victim, the closer, on a replay (spike 09). It is in the host
    * (Ring 3), because only the gates choose when the next statement goes to the server.
+   *
+   * A wait graph that keeps changing would hold a statement for ever, so the hold has one deadline
+   * of `ioDeadlineMs` from the first time it blocks a release: past it, settle reports no-quiet.
    */
   readonly lockSettleMs?: number;
   /** The real time and timers the gates run on (default: the raw primitives). A test of the gates passes a clock it advances itself. */
@@ -110,6 +113,8 @@ interface GatedItem {
   sentAt: number;
   /** When the probe first reported this statement waiting, or null when it is not waiting. */
   waitingSince: number | null;
+  /** When `lockSettleMs` first held this parked statement back since the last release, or null. */
+  heldSince: number | null;
 }
 
 interface ConnState {
@@ -261,6 +266,7 @@ export class DbGates implements HostScheduler {
       timedOut: false,
       sentAt: 0,
       waitingSince: null,
+      heldSince: null,
       resolveGate: undefined,
       rejectGate: undefined,
     };
@@ -322,6 +328,7 @@ export class DbGates implements HostScheduler {
    */
   pause(): void {
     this.driving = false;
+    this.endHold();
   }
 
   /** Resumes choice points for the request that is driving the step now. */
@@ -526,6 +533,7 @@ export class DbGates implements HostScheduler {
       timedOut: false,
       sentAt: 0,
       waitingSince: null,
+      heldSince: null,
     };
     const handle: StatementHandle = {
       done: (error?: string) => this.complete(item, error),
@@ -625,6 +633,7 @@ export class DbGates implements HostScheduler {
 
   /** Releases a parked statement or gate (step 2 of the driver loop). */
   private release(item: GatedItem): void {
+    this.endHold();
     const conn = item.conn;
     if (conn.queue[0] === item) conn.queue.shift();
     else conn.queue.splice(conn.queue.indexOf(item), 1);
@@ -736,6 +745,9 @@ export class DbGates implements HostScheduler {
         }
         const hold = this.lockSettleRemaining();
         if (hold > 0) {
+          const now = this.clock.now();
+          // `waitQuiet`, which runs before each of these sleeps, checks the deadline that starts here.
+          for (const item of parked) item.heldSince ??= now;
           // Sleep one poll interval at most, so that a change during the hold is seen when it occurs.
           await this.waitActivityOr(Math.min(hold, Math.max(1, this.pollMs)));
           continue;
@@ -773,6 +785,9 @@ export class DbGates implements HostScheduler {
       const now = this.clock.now();
       const overdue = units.filter((unit) => !unit.waiting && now - unit.since >= this.ioDeadlineMs);
       if (overdue.length > 0) return { kind: "io", pendingIo: overdue.map((unit) => unit.label) };
+      // Checked here too: while the waits keep changing, the gates may never become quiet again.
+      const stalled = this.heldTooLong();
+      if (stalled !== null) return { kind: "io", pendingIo: stalled };
       // A completion since the last probe may have released a lock a statement is still marked
       // waiting on: an autocommit or multi-statement COMMIT, a DDL, `SET autocommit = 1`, a
       // RESET, a released user lock. Quiet, a release or a timeout must not rest on the old
@@ -896,6 +911,27 @@ export class DbGates implements HostScheduler {
   private lockSettleRemaining(): number {
     if (this.lockSettleMs <= 0 || this.waitingStatements().length === 0) return 0;
     return Math.max(0, this.lockChangedAt + this.lockSettleMs - this.clock.now());
+  }
+
+  /**
+   * The no-quiet report for parked statements that `lockSettleMs` has held for `ioDeadlineMs`, or
+   * null. A wait graph that has stopped changing is no stall: the hold ends by itself.
+   */
+  private heldTooLong(): string[] | null {
+    if (this.lockSettleMs <= 0) return null;
+    const now = this.clock.now();
+    if (now - this.lockChangedAt >= this.lockSettleMs) return null;
+    const held = this.parkedItems().filter((item) => item.heldSince !== null && now - item.heldSince >= this.ioDeadlineMs);
+    if (held.length === 0) return null;
+    const blockers = this.inflightStatements()
+      .map((item) => (item.waiting ? this.waitDescription(item) : `${item.label} is in flight`))
+      .join("; ");
+    return held.map((item) => `${item.label} is held by lockSettleMs while the lock waits keep changing: ${blockers}`);
+  }
+
+  private endHold(): void {
+    if (this.lockSettleMs <= 0) return;
+    for (const item of this.parkedItems()) item.heldSince = null;
   }
 
   /** Step 3: every sent statement waits on a lock and nothing is runnable. */

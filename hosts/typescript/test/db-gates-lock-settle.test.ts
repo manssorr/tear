@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { DbGates, type DbGatesOptions, type GatesClock } from "../src/db/gates.ts";
+import type { SchedulerSettle } from "../src/index.ts";
 import type { GatedConnection, LockProbe, StatementHandle } from "../src/db/types.ts";
 
 /**
@@ -128,6 +129,15 @@ function trial(opts: DbGatesOptions) {
 }
 
 type Trial = ReturnType<typeof trial>;
+
+const BUDGET = 150;
+
+/** What `settle` has returned so far, so that a settle that never returns fails and does not hang. */
+function settling(t: Trial) {
+  const state: { outcome?: SchedulerSettle } = {};
+  void t.gates.settle().then((outcome) => (state.outcome = outcome));
+  return state;
+}
 
 async function inRounds(opts: DbGatesOptions, body: (t: Trial) => Promise<void>): Promise<void> {
   for (let round = 0; round < ROUNDS; round++) {
@@ -266,6 +276,120 @@ describe("DbGates lockSettleMs", () => {
         first.handle.done();
         await t.clock.to(t.clock.now());
         expect(parked.at()).toBe(seen + 10);
+      }),
+    TIMEOUT,
+  );
+
+  test(
+    "a hold on a wait graph that keeps changing ends as no-quiet after ioDeadlineMs",
+    () =>
+      // Catches: each change restarts the settle time and nothing bounds the hold
+      inRounds({ lockSettleMs: SETTLE, ioDeadlineMs: BUDGET }, async (t) => {
+        t.open("d");
+        t.submit(t.a);
+        const parked = t.submit(t.b);
+        await t.clock.to(t.clock.now());
+        const first = await t.show(["a"], [["a", "c"]]);
+        const settle = settling(t);
+        for (let step = 1; step * 10 < BUDGET; step++) {
+          await t.clock.to(first + step * 10);
+          t.lock.report(["a"], [["a", step % 2 === 0 ? "c" : "d"]]);
+        }
+        await t.clock.to(first + BUDGET - 1);
+        expect(settle.outcome).toBeUndefined();
+        await t.clock.to(first + BUDGET);
+        expect(settle.outcome).toMatchObject({ settled: false, reason: "io" });
+        expect(settle.outcome!.pendingIo).toHaveLength(1);
+        expect(settle.outcome!.pendingIo[0]).toMatch(
+          /^c2: SELECT k FOR UPDATE is held by lockSettleMs.*c1: SELECT k FOR UPDATE waits on a lock held by c[34]/,
+        );
+        expect(parked.at()).toBeUndefined();
+      }),
+    TIMEOUT,
+  );
+
+  test(
+    "the hold ends as no-quiet when two statements take turns to wait",
+    () =>
+      // Catches: the deadline is checked only before a hold sleep. One unit always runs, so the
+      // gates never become quiet, and each wait that ends gives its statement a new I/O deadline.
+      inRounds({ lockSettleMs: SETTLE, ioDeadlineMs: BUDGET }, async (t) => {
+        t.submit(t.a);
+        t.submit(t.b);
+        await t.clock.to(t.clock.now());
+        const first = await t.show(["a"]);
+        t.submit(t.c, { gated: false });
+        const settle = settling(t);
+        for (let step = 1; step * 5 < BUDGET; step++) {
+          await t.clock.to(first + step * 5);
+          t.lock.report([step % 2 === 0 ? "a" : "c"]);
+        }
+        await t.clock.to(first + BUDGET);
+        expect(settle.outcome).toMatchObject({ settled: false, reason: "io" });
+        expect(settle.outcome!.pendingIo[0]).toMatch(/^c2: SELECT k FOR UPDATE is held by lockSettleMs/);
+      }),
+    TIMEOUT,
+  );
+
+  test(
+    "each release gives the next hold a full deadline",
+    () =>
+      // Catches: the deadline is not cleared at a release, so short holds add up to a stall
+      inRounds({ lockSettleMs: SETTLE, ioDeadlineMs: BUDGET }, async (t) => {
+        const parked = [t.a, t.b, t.c, t.open("d")].map((conn) => t.submit(conn));
+        await t.clock.to(t.clock.now());
+        const settle = settling(t);
+        const waiting: string[] = [];
+        for (const [index, serverId] of ["a", "b", "c"].entries()) {
+          waiting.push(serverId);
+          const seen = await t.show([...waiting]);
+          await expectSentAt(t, parked[index + 1]!, seen + SETTLE);
+        }
+        expect(settle.outcome).toBeUndefined();
+      }),
+    TIMEOUT,
+  );
+
+  test(
+    "a wait that ended long ago does not turn a running statement into a stall",
+    () =>
+      // Catches: the deadline of the hold still applies when the wait graph stopped changing
+      inRounds({ lockSettleMs: SETTLE, ioDeadlineMs: BUDGET }, async (t) => {
+        const first = t.submit(t.a);
+        const parked = t.submit(t.b);
+        await t.clock.to(t.clock.now());
+        const seen = await t.show(["a"]);
+        const settle = settling(t);
+        await t.clock.to(seen + 10);
+        await t.show([]);
+        // `a` runs again with its own I/O deadline, past the end of the hold's deadline.
+        await t.clock.to(seen + BUDGET + 5);
+        expect(settle.outcome).toBeUndefined();
+        first.handle.done();
+        await t.clock.to(t.clock.now());
+        expect(parked.at()).toBe(seen + BUDGET + 5);
+      }),
+    TIMEOUT,
+  );
+
+  test(
+    "a pause ends the deadline of the hold",
+    () =>
+      // Catches: the time between two requests counts against the hold
+      inRounds({ lockSettleMs: SETTLE, ioDeadlineMs: BUDGET }, async (t) => {
+        t.submit(t.a);
+        const parked = t.submit(t.b);
+        await t.clock.to(t.clock.now());
+        const first = await t.show(["a"], [["a", "x"]]);
+        t.gates.pause();
+        await t.clock.to(first + 2 * BUDGET);
+        const graph = t.lock.report(["a"], [["a", "y"]]);
+        t.gates.resume();
+        const settle = settling(t);
+        await t.clock.to(t.clock.now() + 1);
+        const moved = t.lock.seenAt(graph);
+        await expectSentAt(t, parked, moved + SETTLE);
+        expect(settle.outcome?.settled).not.toBe(false);
       }),
     TIMEOUT,
   );
