@@ -57,6 +57,15 @@ export interface DbGatesOptions extends StepSchedulerOptions {
   readonly weightSettleMs?: number;
   /** Real ms a wait-for cycle may persist (the server is breaking a deadlock) before it counts as stuck (default 250; MySQL breaks a cycle in under 5 ms, spike S6). */
   readonly deadlockGraceMs?: number;
+  /**
+   * Real ms a parked statement is held while a lock wait exists, counted from the last observed
+   * change of the wait-for edges or of the set of waiting statements (default 0: no hold).
+   * PostgreSQL checks for a deadlock on a wall-clock timer (`deadlock_timeout`). The hold gives
+   * the earlier waiters time to run that check before the next release can close the cycle, so
+   * the server picks the same victim, the closer, on a replay (spike 09). It is in the host
+   * (Ring 3), because only the gates choose when the next statement goes to the server.
+   */
+  readonly lockSettleMs?: number;
 }
 
 /** One `takeEvents` entry: a statement or gate the gates released, saw waiting, or ended. */
@@ -143,6 +152,7 @@ export class DbGates implements HostScheduler {
   private readonly pollMs: number;
   private readonly weightSettleMs: number;
   private readonly deadlockGraceMs: number;
+  private readonly lockSettleMs: number;
   private readonly taskContext = new AsyncLocalStorage<string>();
   private readonly stallListeners = new Set<(outcome: SchedulerSettle | null) => void>();
   private readonly conns: ConnState[] = [];
@@ -173,6 +183,10 @@ export class DbGates implements HostScheduler {
   private lastEdges: ReadonlyArray<readonly [string, string]> = [];
   private cycle = false;
   private cycleSince: number | null = null;
+  /** The waits the last snapshot showed, and when `lockSettleMs` last started over. */
+  private lockWaiters: ReadonlySet<GatedItem> = new Set();
+  private lockEdges: ReadonlySet<string> = new Set();
+  private lockChangedAt = 0;
   private tornDown = false;
   private aborted = false;
   private stalled = false;
@@ -186,6 +200,7 @@ export class DbGates implements HostScheduler {
     this.pollMs = opts.pollMs ?? 2;
     this.weightSettleMs = opts.weightSettleMs ?? 50;
     this.deadlockGraceMs = opts.deadlockGraceMs ?? 250;
+    this.lockSettleMs = opts.lockSettleMs ?? 0;
   }
 
   /** Registers a physical connection; names it `c1`, `c2`, … in registration order. */
@@ -702,6 +717,12 @@ export class DbGates implements HostScheduler {
           await this.waitActivityOr(settle);
           continue;
         }
+        const hold = this.lockSettleRemaining();
+        if (hold > 0) {
+          // Sleep one poll interval at most, so that a change during the hold is seen when it occurs.
+          await this.waitActivityOr(Math.min(hold, Math.max(1, this.pollMs)));
+          continue;
+        }
         const chosen = this.steps.pick(parked.map((item) => ({ id: item.id, label: item.label })));
         const item = parked.find((candidate) => candidate.id === chosen.id)!;
         this.release(item);
@@ -813,6 +834,7 @@ export class DbGates implements HostScheduler {
         item.waitingSince = null;
       }
     }
+    this.noteWaitGraph(edges);
     this.lastEdges = edges;
     this.cycle = hasCycle(edges);
     if (!this.cycle) this.cycleSince = null;
@@ -837,6 +859,26 @@ export class DbGates implements HostScheduler {
     for (const item of waiting) newest = Math.max(newest, item.waitingSince ?? item.sentAt);
     const age = raw.dateNow() - newest;
     return age >= this.weightSettleMs ? 0 : this.weightSettleMs - age;
+  }
+
+  /**
+   * Starts the settle time over when a snapshot shows other waits than the one before. The
+   * statements themselves are compared, not their `waiting` flags: a transaction end clears every
+   * flag, and the same waits seen again are no change.
+   */
+  private noteWaitGraph(edges: ReadonlyArray<readonly [string, string]>): void {
+    const waiters = new Set(this.waitingStatements());
+    const members = new Set(edges.map((edge) => JSON.stringify(edge)));
+    if (sameMembers(waiters, this.lockWaiters) && sameMembers(members, this.lockEdges)) return;
+    this.lockWaiters = waiters;
+    this.lockEdges = members;
+    this.lockChangedAt = raw.dateNow();
+  }
+
+  /** How long a parked statement must still be held while a statement waits on a lock. */
+  private lockSettleRemaining(): number {
+    if (this.lockSettleMs <= 0 || this.waitingStatements().length === 0) return 0;
+    return Math.max(0, this.lockChangedAt + this.lockSettleMs - raw.dateNow());
   }
 
   /** Step 3: every sent statement waits on a lock and nothing is runnable. */
@@ -997,6 +1039,12 @@ function eventData(item: GatedItem): DbGateEvent["data"] {
 
 function teardownSettle(): SchedulerSettle {
   return { settled: false, reason: "teardown", pendingIo: [], nextTimerNs: null };
+}
+
+function sameMembers<T>(a: ReadonlySet<T>, b: ReadonlySet<T>): boolean {
+  if (a.size !== b.size) return false;
+  for (const member of a) if (!b.has(member)) return false;
+  return true;
 }
 
 /** Whether the wait-for edges contain a cycle (a deadlock the server is about to break). */
