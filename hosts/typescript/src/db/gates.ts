@@ -70,10 +70,9 @@ export interface DbGatesOptions extends StepSchedulerOptions {
    * A wait-for cycle that is there at the deadline keeps its `deadlockGraceMs` first.
    */
   readonly lockSettleMs?: number;
-  /** The real time and timers the gates run on (default: the raw primitives). A test of the gates passes a clock it advances itself. */
-  readonly clock?: GatesClock;
 }
 
+/** The real time and timers the gates run on. Only `DbGatesCore` takes one. */
 export interface GatesClock {
   /** Real ms, from any fixed start. */
   now(): number;
@@ -159,12 +158,10 @@ function byDefaultId(a: GatedItem, b: GatedItem): number {
 }
 
 /**
- * Orders an app's database statements, one at a time per connection, following tear's schedule on
- * the `db` stream. Register each physical connection with `connection`; the adapter hands every
- * command it would send to `GatedConnection.submit`. Statements and `reached` gates that are
- * ready to run are choice points, released one per `StepScheduler.pick`.
+ * `DbGates` with its clock as an argument, so that a test of the gates can pass one it advances.
+ * Apps use `DbGates`; `@tear/host/db` does not export this class.
  */
-export class DbGates implements HostScheduler {
+export class DbGatesCore implements HostScheduler {
   readonly stream = "db" as const;
   private readonly steps: StepScheduler;
   private readonly dialect: SqlDialect;
@@ -214,7 +211,7 @@ export class DbGates implements HostScheduler {
   private stalled = false;
   private readonly abortListeners = new Set<() => void>();
 
-  constructor(opts: DbGatesOptions = {}) {
+  constructor(opts: DbGatesOptions = {}, clock: GatesClock = rawClock) {
     this.steps = new StepScheduler(opts);
     this.dialect = opts.dialect ?? mysqlDialect;
     this.ioDeadlineMs = opts.ioDeadlineMs ?? defaultIoDeadlineMs(process.env);
@@ -223,7 +220,7 @@ export class DbGates implements HostScheduler {
     this.weightSettleMs = opts.weightSettleMs ?? 50;
     this.deadlockGraceMs = opts.deadlockGraceMs ?? 250;
     this.lockSettleMs = opts.lockSettleMs ?? 0;
-    this.clock = opts.clock ?? rawClock;
+    this.clock = clock;
   }
 
   /** Registers a physical connection; names it `c1`, `c2`, … in registration order. */
@@ -1069,6 +1066,18 @@ export class DbGates implements HostScheduler {
     this.unordered = [];
     batch.sort((a, b) => a.index - b.index);
     for (const { event } of batch) this.events.push(event);
+  }
+}
+
+/**
+ * Orders an app's database statements, one at a time per connection, following tear's schedule on
+ * the `db` stream. Register each physical connection with `connection`; the adapter hands every
+ * command it would send to `GatedConnection.submit`. Statements and `reached` gates that are
+ * ready to run are choice points, released one per `StepScheduler.pick`.
+ */
+export class DbGates extends DbGatesCore {
+  constructor(options?: DbGatesOptions) {
+    super(options);
   }
 }
 
