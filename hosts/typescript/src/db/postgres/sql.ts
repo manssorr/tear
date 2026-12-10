@@ -124,14 +124,32 @@ const upper = (token: SqlToken | undefined): string => (token?.kind === "word" ?
 const isPunct = (token: SqlToken | undefined, text: string): boolean => token?.kind === "punct" && token.text === text;
 const isName = (token: SqlToken | undefined): boolean => token?.kind === "word" || token?.kind === "quoted";
 
-/** The tokens outside all parentheses, with their positions in `tokens`. */
-function* topLevel(tokens: readonly SqlToken[], start = 0): Iterable<[number, SqlToken]> {
-  let depth = 0;
-  for (let i = start; i < tokens.length; i++) {
-    const token = tokens[i]!;
-    if (isPunct(token, "(")) depth++;
-    else if (isPunct(token, ")")) depth = Math.max(0, depth - 1);
-    else if (depth === 0) yield [i, token];
+/** For each `(`, the index of its `)`, or the token count when it has none. */
+function matchParens(tokens: readonly SqlToken[]): number[] {
+  const close: number[] = [];
+  const open: number[] = [];
+  tokens.forEach((token, i) => {
+    if (isPunct(token, "(")) {
+      open.push(i);
+      close[i] = tokens.length;
+    } else if (isPunct(token, ")")) {
+      const from = open.pop();
+      if (from !== undefined) close[from] = i;
+    }
+  });
+  return close;
+}
+
+/** The tokens from `start` to `end` outside all parentheses, with their positions in `tokens`. */
+function* topLevel(
+  tokens: readonly SqlToken[],
+  close = matchParens(tokens),
+  start = 0,
+  end = tokens.length,
+): Iterable<[number, SqlToken]> {
+  for (let i = start; i < end; i++) {
+    if (isPunct(tokens[i], "(")) i = close[i]!;
+    else yield [i, tokens[i]!];
   }
 }
 
@@ -196,7 +214,7 @@ function summarizeSelect(tokens: readonly SqlToken[], verb: number): string {
   let hasFrom = false;
   let relation: string | undefined;
   let lock: string | undefined;
-  for (const [i, token] of topLevel(tokens, verb)) {
+  for (const [i, token] of topLevel(tokens, matchParens(tokens), verb)) {
     if (upper(token) === "FROM" && upper(tokens[i - 1]) !== "DISTINCT") {
       hasFrom = true;
       // A subquery gives no name here: `FROM (SELECT ...)`.
@@ -210,23 +228,23 @@ function summarizeSelect(tokens: readonly SqlToken[], verb: number): string {
 
 /** The main statement of a `WITH` query: the first top-level verb that does not name a CTE. */
 function mainVerb(tokens: readonly SqlToken[]): number {
-  for (const [i, token] of topLevel(tokens, 1)) {
+  for (const [i, token] of topLevel(tokens, matchParens(tokens), 1)) {
     const before = tokens[i - 1];
     if (MAIN_VERBS.has(upper(token)) && !isPunct(before, ",") && !["WITH", "RECURSIVE"].includes(upper(before))) return i;
   }
   return 0;
 }
 
-/** A statement without its outer parentheses, which hide it from the depth-0 walk. */
-function unwrap(tokens: readonly SqlToken[]): readonly SqlToken[] {
-  const open = tokens.findIndex((token) => !isPunct(token, "("));
-  return open > 0 ? tokens.slice(open, -open) : tokens;
+/** The index of the first token at or after `i` that does not open a parenthesis. */
+function afterParens(tokens: readonly SqlToken[], i = 0): number {
+  while (isPunct(tokens[i], "(")) i++;
+  return i;
 }
 
 const verbIndex = (tokens: readonly SqlToken[]): number => (upper(tokens[0]) === "WITH" ? mainVerb(tokens) : 0);
 
-function summarizeStatement(statement: readonly SqlToken[]): string {
-  const tokens = unwrap(statement);
+/** The summary of a statement that does not start with a parenthesis. */
+function summarizeVerb(tokens: readonly SqlToken[]): string {
   const verb = verbIndex(tokens);
   const keyword = upper(tokens[verb]);
   if (keyword === "") return "STATEMENT";
@@ -243,6 +261,31 @@ function summarizeStatement(statement: readonly SqlToken[]): string {
   return keyword;
 }
 
+/** The lock clauses outside all parentheses between `start` and `end`. */
+function lockClauses(tokens: readonly SqlToken[], close: number[], start: number, end: number): string[] {
+  const clauses: string[] = [];
+  for (const [i] of topLevel(tokens, close, start, end)) {
+    const clause = lockClauseAt(tokens, i);
+    if (clause !== undefined) clauses.push(clause);
+  }
+  return clauses;
+}
+
+function summarizeStatement(tokens: readonly SqlToken[]): string {
+  const close = matchParens(tokens);
+  const start = afterParens(tokens);
+  let end = tokens.length;
+  // `(SELECT ...) FOR UPDATE`: the clauses after a query group belong to the query in it.
+  const outer: string[][] = [];
+  for (let i = 0; i < start; i++) {
+    const closed = Math.min(close[i]!, end);
+    outer.push(lockClauses(tokens, close, closed + 1, end));
+    end = closed;
+  }
+  const summary = summarizeVerb(tokens.slice(start, end));
+  return [summary, ...outer.reverse().flat()].join(" ");
+}
+
 /** One summary for each statement, in order. */
 function summarizeSql(sql: string): string {
   return splitStatements(sql).map(summarizeStatement).join("; ") || "STATEMENT";
@@ -254,12 +297,13 @@ const NO_LOCK_VERBS = new Set(["BEGIN", "START", "SET", "SHOW", "SAVEPOINT", "RE
 const WRITE_WORDS = new Set(["INSERT", "UPDATE", "DELETE", "MERGE", "INTO"]);
 
 function takesNoLock(statement: readonly SqlToken[]): boolean {
-  const tokens = unwrap(statement);
+  const tokens = statement.slice(afterParens(statement));
   const keyword = upper(tokens[verbIndex(tokens)]);
   if (NO_LOCK_VERBS.has(keyword)) return upper(tokens[1]) !== "CONSTRAINTS";
-  return keyword === "SELECT" && !tokens.some((token, i) =>
+  // The lock scan reads the whole statement: a clause can follow the closing parenthesis.
+  return keyword === "SELECT" && !statement.some((token, i) =>
     WRITE_WORDS.has(upper(token)) ||
-    lockClauseAt(tokens, i) !== undefined ||
+    lockClauseAt(statement, i) !== undefined ||
     (isName(token) && /^pg_advisory/i.test(token.text)));
 }
 

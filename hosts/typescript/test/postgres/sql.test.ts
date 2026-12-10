@@ -243,3 +243,17 @@ test("a long comment after a string does not stall the tokenizer", () => {
   expect(summarizeSql(`SELECT 'a' ${"-".repeat(60)}`)).toBe("SELECT");
   expect(performance.now() - started).toBeLessThan(500);
 });
+
+test("a lock clause after a parenthesized query counts", () => {
+  // Catches: the outer parentheses are cut off together with the words after them
+  const clauses = ["FOR UPDATE", "FOR NO KEY UPDATE", "FOR SHARE", "FOR KEY SHARE"];
+  expectTable(canWaitOnLock, clauses.flatMap((clause) => [
+    [`(SELECT * FROM accounts) ${clause}`, true],
+    [`((SELECT * FROM accounts)) ${clause}`, true],
+  ]));
+  expectTable(summarizeSql, [
+    ...clauses.map((clause) => [`(SELECT * FROM accounts) ${clause}`, `SELECT accounts ${clause}`] as const),
+    ["((SELECT * FROM accounts)) FOR UPDATE SKIP LOCKED", "SELECT accounts FOR UPDATE SKIP LOCKED"],
+    ["(SELECT * FROM accounts FOR SHARE) ORDER BY 1", "SELECT accounts FOR SHARE"],
+  ]);
+});
