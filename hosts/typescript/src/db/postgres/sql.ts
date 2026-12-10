@@ -131,15 +131,34 @@ export function tokenizeSql(sql: string): SqlToken[] {
   return tokens;
 }
 
-/** The tokens of each statement in a text, split at the `;` outside all parentheses. */
+/** True when the statement at `start` creates a function or a procedure. */
+function definesRoutine(tokens: readonly SqlToken[], start: number): boolean {
+  if (upper(tokens[start]) !== "CREATE") return false;
+  const kind = upper(tokens[start + 1]) === "OR" ? start + 3 : start + 1;
+  return upper(tokens[kind]) === "FUNCTION" || upper(tokens[kind]) === "PROCEDURE";
+}
+
+/**
+ * The tokens of each statement in a text, split at the `;` outside all parentheses. A routine's
+ * `BEGIN ATOMIC ... END` body holds statements of its own and stays whole.
+ */
 export function splitStatements(sql: string): SqlToken[][] {
   const tokens = tokenizeSql(sql);
   const statements: SqlToken[][] = [];
   let start = 0;
+  let inBody = false;
   for (const [i, token] of topLevel(tokens)) {
-    if (!isPunct(token, ";")) continue;
-    if (i > start) statements.push(tokens.slice(start, i));
-    start = i + 1;
+    if (inBody) {
+      // Every statement in the body ends with `;`, so the body's `END` follows one. A `CASE ... END`
+      // does not.
+      const before = tokens[i - 1];
+      if (upper(token) === "END" && (isPunct(before, ";") || upper(before) === "ATOMIC")) inBody = false;
+    } else if (upper(token) === "ATOMIC" && upper(tokens[i - 1]) === "BEGIN") {
+      inBody = definesRoutine(tokens, start);
+    } else if (isPunct(token, ";")) {
+      if (i > start) statements.push(tokens.slice(start, i));
+      start = i + 1;
+    }
   }
   if (tokens.length > start) statements.push(tokens.slice(start));
   return statements;

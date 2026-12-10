@@ -279,3 +279,23 @@ test("only a call of a blocking advisory lock function can wait", () => {
   ]);
   expectTable(summarizeSql, [[`SELECT U&"pg\\005fadvisory_xact_lock"(13)`, "SELECT pg_advisory_xact_lock"]]);
 });
+
+test("a BEGIN ATOMIC routine body stays in one statement through its END", () => {
+  // Catches: the split cuts the routine body at its semicolons and reads its END as COMMIT
+  const routine = "CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT CASE WHEN true THEN 1 END; SELECT 1; END";
+  const empty = "create or replace procedure p() language sql begin atomic end";
+  expectTable((sql) => splitStatements(sql).length, [
+    [routine, 1],
+    [`${empty};`, 1],
+    [`${routine}; COMMIT; BEGIN`, 3],
+    // Only a routine definition has such a body.
+    ["SELECT begin atomic FROM t; END", 2],
+    ["BEGIN; SELECT 1; END", 3],
+  ]);
+  expectTable(endsTransaction, [
+    [`${routine};`, false],
+    [`${empty};`, false],
+    [`${routine}; COMMIT`, true],
+  ]);
+  expectTable(summarizeSql, [[`${routine}; COMMIT`, "CREATE; COMMIT"]]);
+});
