@@ -2,8 +2,11 @@
 import type { SqlDialect } from "../types.ts";
 
 export interface SqlToken {
-  /** `word` is a keyword or an unquoted identifier; `quoted` is a `"..."` identifier; `param` is `$1`. */
-  readonly kind: "word" | "quoted" | "string" | "param" | "punct";
+  /**
+   * `word` is a keyword or an unquoted identifier; `quoted` is a `"..."` identifier; `param` is `$1`.
+   * `invalid` marks text that PostgreSQL rejects: it does not close, or it has a bad escape.
+   */
+  readonly kind: "word" | "quoted" | "string" | "param" | "punct" | "invalid";
   /** The content, without quotes. A string keeps its backslash sequences as written. */
   readonly text: string;
 }
@@ -22,8 +25,10 @@ function matchAt(pattern: RegExp, sql: string, at: number): string | undefined {
   return pattern.exec(sql)?.[0];
 }
 
+const INVALID: SqlToken = { kind: "invalid", text: "" };
+
 /** The text of the string or quoted name that opens at `at`, and the index after it. */
-function readQuoted(sql: string, at: number, escapes: boolean): { text: string; end: number } {
+function readQuoted(sql: string, at: number, escapes: boolean): { text: string; end: number; closed: boolean } {
   const quote = sql[at]!;
   let text = "";
   let i = at + 1;
@@ -38,15 +43,15 @@ function readQuoted(sql: string, at: number, escapes: boolean): { text: string; 
       i += 2;
     } else {
       const next = quote === "'" ? matchAt(STRING_CONTINUES, sql, i + 1) : undefined;
-      if (next === undefined) return { text, end: i + 1 };
+      if (next === undefined) return { text, end: i + 1, closed: true };
       i += 1 + next.length;
     }
   }
-  return { text, end: sql.length };
+  return { text, end: sql.length, closed: false };
 }
 
 /** The index after the block comment that opens at `at`. Block comments nest. */
-function skipComment(sql: string, at: number): number {
+function skipComment(sql: string, at: number): { end: number; closed: boolean } {
   let depth = 0;
   let i = at;
   while (i < sql.length) {
@@ -60,18 +65,24 @@ function skipComment(sql: string, at: number): number {
     i += 2;
     if (depth === 0) break;
   }
-  return i;
+  return { end: i, closed: depth === 0 };
 }
 
-/** The name that a `U&"..."` identifier spells with its escape character. */
-function decodeUnicode(text: string, escape: string): string {
-  const mark = escape.replace(/[^A-Za-z0-9]/g, "\\$&");
-  const sequence = new RegExp(`${mark}(?:(${mark})|([0-9A-Fa-f]{4})|\\+([0-9A-Fa-f]{6}))`, "g");
-  return text.replace(sequence, (written, itself?: string, short?: string, long?: string) => {
+/** The name that a `U&"..."` identifier spells, or undefined when an escape in it is bad. */
+function decodeUnicode(text: string, escape: string): string | undefined {
+  if (escape.length !== 1 || /[0-9A-Fa-f+'"\s]/.test(escape)) return undefined;
+  const mark = escape.replace(/[^A-Za-z0-9]/, "\\$&");
+  const sequence = new RegExp(`${mark}(?:(${mark})|([0-9A-Fa-f]{4})|\\+([0-9A-Fa-f]{6}))?`, "g");
+  let bad = false;
+  const name = text.replace(sequence, (_written, itself?: string, short?: string, long?: string) => {
     if (itself !== undefined) return itself;
-    const code = Number.parseInt(short ?? long!, 16);
-    return code > 0x10ffff ? written : String.fromCodePoint(code);
+    const code = Number.parseInt(short ?? long ?? "", 16);
+    // NaN is a lone escape character.
+    if (code <= 0x10ffff) return String.fromCodePoint(code);
+    bad = true;
+    return "";
   });
+  return bad ? undefined : name;
 }
 
 /** Splits SQL into tokens and drops blanks and comments. Text that does not close runs to the end. */
@@ -86,20 +97,24 @@ export function tokenizeSql(sql: string): SqlToken[] {
       continue;
     }
     if (char === "/" && sql[i + 1] === "*") {
-      i = skipComment(sql, i);
+      const { end, closed } = skipComment(sql, i);
+      if (!closed) tokens.push(INVALID);
+      i = end;
       continue;
     }
     if ((char === "u" || char === "U") && sql[i + 1] === "&" && sql[i + 2] === '"') {
-      const { text, end } = readQuoted(sql, i + 2, false);
+      const { text, end, closed } = readQuoted(sql, i + 2, false);
       unicodeNames.push(tokens.length);
       tokens.push({ kind: "quoted", text });
+      if (!closed) tokens.push(INVALID);
       i = end;
       continue;
     }
     const escaped = (char === "e" || char === "E") && sql[i + 1] === "'";
     if (escaped || char === "'" || char === '"') {
-      const { text, end } = readQuoted(sql, escaped ? i + 1 : i, escaped);
+      const { text, end, closed } = readQuoted(sql, escaped ? i + 1 : i, escaped);
       tokens.push({ kind: char === '"' ? "quoted" : "string", text });
+      if (!closed) tokens.push(INVALID);
       i = end;
       continue;
     }
@@ -108,6 +123,7 @@ export function tokenizeSql(sql: string): SqlToken[] {
       if (quote !== undefined) {
         const close = sql.indexOf(quote, i + quote.length);
         tokens.push({ kind: "string", text: sql.slice(i + quote.length, close < 0 ? sql.length : close) });
+        if (close < 0) tokens.push(INVALID);
         i = close < 0 ? sql.length : close + quote.length;
         continue;
       }
@@ -126,7 +142,7 @@ export function tokenizeSql(sql: string): SqlToken[] {
   for (const at of unicodeNames.reverse()) {
     const given = upper(tokens[at + 1]) === "UESCAPE" && tokens[at + 2]?.kind === "string";
     const text = decodeUnicode(tokens[at]!.text, given ? tokens[at + 2]!.text : "\\");
-    tokens.splice(at, given ? 3 : 1, { kind: "quoted", text });
+    tokens.splice(at, given ? 3 : 1, text === undefined ? INVALID : { kind: "quoted", text });
   }
   return tokens;
 }
@@ -367,7 +383,7 @@ function summarizeStatement(tokens: readonly SqlToken[]): string {
     start = list.main;
   }
   const summary = summarizeVerb(tokens.slice(start, end));
-  return [summary, ...outer.reverse().flat()].join(" ");
+  return [summary].concat(outer.reverse().flat()).join(" ");
 }
 
 /** One summary for each statement, in order. */
@@ -410,12 +426,23 @@ function startsAsRead(tokens: readonly SqlToken[]): boolean {
   return true;
 }
 
+function parensBalance(tokens: readonly SqlToken[]): boolean {
+  let depth = 0;
+  for (const token of tokens) {
+    if (isPunct(token, "(")) depth++;
+    else if (isPunct(token, ")") && --depth < 0) return false;
+  }
+  return depth === 0;
+}
+
 /** `INTO` after `AS` or `.` is a name. Anywhere else in a read, it creates a table. */
 function selectsInto(tokens: readonly SqlToken[], at: number): boolean {
   return upper(tokens[at]) === "INTO" && upper(tokens[at - 1]) !== "AS" && !isPunct(tokens[at - 1], ".");
 }
 
+/** False when in doubt. A false "can wait" costs little, and a false "cannot wait" hangs a trial. */
 function takesNoLock(statement: readonly SqlToken[]): boolean {
+  if (statement.some((token) => token.kind === "invalid") || !parensBalance(statement)) return false;
   const keyword = upper(statement[0]);
   if (NO_LOCK_VERBS.has(keyword)) return upper(statement[1]) !== "CONSTRAINTS";
   // The lock scan reads the whole statement: a clause can follow a closing parenthesis.

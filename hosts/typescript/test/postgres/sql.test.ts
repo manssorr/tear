@@ -326,3 +326,29 @@ test("a name that spells a command is not read as a command", () => {
     ["(SELECT 1 INTO copy)", true],
   ]);
 });
+
+test("a statement whose parse is not certain can wait", () => {
+  // Catches: a text that the parser cannot follow is taken as a plain read
+  const deep = 50_000;
+  expectTable(canWaitOnLock, [
+    ["SELECT 'open", true],
+    [`SELECT 1 AS "open`, true],
+    ["SELECT $$open", true],
+    ["SELECT 1 /* open", true],
+    ["SELECT 1)", true],
+    ["SELECT (1", true],
+    [`SELECT U&"\\zz" FROM accounts`, true],
+    [`SELECT U&"x" UESCAPE 'ab' FROM accounts`, true],
+    ["SET lock_timeout = '1s", true],
+    ["WITH x AS SELECT 1 SELECT 2", true],
+    ["WITH x (SELECT 1) SELECT 2", true],
+    ["WITH x AS (SELECT 1) SEARCH SIDEWAYS SELECT 2", true],
+    ["WITH x AS (SELECT 1) FROBNICATE", true],
+
+    // A line comment that runs to the end of the text is closed.
+    ["SELECT 1 -- open (", false],
+    // Deep nesting is a certain plain read, and no method overflows on it.
+    ["(".repeat(deep) + "SELECT 1" + ")".repeat(deep), false],
+    ["WITH a AS (".repeat(deep) + "SELECT 1" + ") SELECT 1".repeat(deep), false],
+  ]);
+});
