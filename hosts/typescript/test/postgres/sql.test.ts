@@ -303,8 +303,8 @@ test("a BEGIN ATOMIC routine body stays in one statement through its END", () =>
 test("a name that spells a command is not read as a command", () => {
   // Catches: the verb scan takes the first command word after WITH, also when it names a column
   const cycle = "WITH RECURSIVE t(id) AS (SELECT 1 UNION ALL SELECT id FROM t) CYCLE id SET delete USING path SELECT * FROM t";
-  const search = "WITH RECURSIVE t(id) AS (SELECT 1) SEARCH DEPTH FIRST BY id, n SET update " +
-    "CYCLE id SET c TO 'y' DEFAULT 'n' USING insert SELECT * FROM t";
+  const search = "WITH RECURSIVE t(id, n) AS (SELECT 1, 1 UNION ALL SELECT id + 1, n FROM t WHERE id < 3) " +
+    "SEARCH DEPTH FIRST BY id, n SET update CYCLE id SET c TO 'y' DEFAULT 'n' USING insert SELECT * FROM t";
   expectTable(summarizeSql, [
     [cycle, "SELECT t"],
     [search, "SELECT t"],
