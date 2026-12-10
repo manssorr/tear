@@ -62,7 +62,7 @@ describePostgres("owned PostgreSQL server (requires TEAR_POSTGRES)", () => {
     return target;
   }
 
-  // Catches: postgres starts with a TCP listener
+  // Catches: postgres opens a TCP listener, even if the configuration file disables it
   test("starts a live postgres with a Unix socket in a private directory and no TCP listener", async () => {
     const { pid, directory, socketPath } = await start(makeServer());
     expect(alive(pid)).toBe(true);
@@ -72,6 +72,8 @@ describePostgres("owned PostgreSQL server (requires TEAR_POSTGRES)", () => {
     expect(statSync(socketPath).mode & 0o777).toBe(0o700);
     const settings = readFileSync(path.join(directory, "data", "postgresql.conf"), "utf8");
     expect(settings.split("\n").filter((line) => line.startsWith("listen_addresses"))).toEqual(["listen_addresses = ''"]);
+    const pidFile = readFileSync(path.join(directory, "data", "postmaster.pid"), "utf8").split("\n");
+    expect(pidFile[5]).toBe(""); // Line 6 records the effective TCP listen address.
   });
 
   // Catches: stop returns while postgres still runs
