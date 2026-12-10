@@ -10,7 +10,11 @@
  * connections are waiting, so tear chooses another connection instead of hanging.
  */
 
-/** The SQL text rules for the database that the gates control. */
+/**
+ * The SQL text rules for the database that the gates control. Each method must be a pure function
+ * that never throws: the gates call them while they settle a statement, and a throw there would
+ * leave the statement unsettled.
+ */
 export interface SqlDialect {
   /** Returns the short SQL summary in a statement's label. */
   summarizeSql(sql: string): string;

@@ -559,11 +559,14 @@ export class DbGates implements HostScheduler {
     item.waitingSince = null;
     if (item.conn.inflight === item) item.conn.inflight = null;
     this.completionGen++;
-    // A transaction end or a failure (a deadlock can roll a transaction back) can release locks.
-    // Discard earlier wait observations and give the other statements a fresh I/O deadline.
-    // Any other completion preserves the other connections' waits. Resetting those waits on
-    // every completion added the full weightSettleMs delay to each release with two waiters.
-    // It also reset each I/O deadline, so the gates missed statements that never answered.
+    // A transaction end (as the dialect sees it) or a failed statement (a deadlock rolls the
+    // transaction back) can have granted every lock: no earlier "waiting" observation holds, and a
+    // statement that waited most of its deadline gets a fresh one to answer. Any other completion
+    // leaves the other connections' waits as they are. Clearing them re-stamped a wait that was
+    // already old as new, so every release paid weightSettleMs again while any statement waited: a
+    // long transaction with two waiters ran at ~20 statements/s and crossed the host call timeout.
+    // It also reset every in-flight statement's sentAt, which hid one that never answers from the
+    // I/O deadline.
     if (error !== undefined || (item.sql !== undefined && this.dialect.endsTransaction(item.sql))) {
       const now = raw.dateNow();
       for (const conn of this.conns) {
@@ -841,7 +844,9 @@ export class DbGates implements HostScheduler {
     if (this.onStuck === "fail") {
       return { kind: "io", pendingIo: waiting.map((item) => this.waitDescription(item)) };
     }
-    // Only statements the dialect marks as able to wait are eligible for a lock-wait timeout.
+    // Only a statement that can take a lock can be blocked on one (the dialect decides). A plain
+    // read reported waiting is a probe false positive: timing it out would manufacture a lock
+    // timeout in an app that never waited on a row.
     const candidates = waiting.filter((item) => item.sql !== undefined && this.dialect.canWaitOnLock(item.sql));
     if (candidates.length === 0) {
       return { kind: "io", pendingIo: waiting.map((item) => `${item.label} is marked waiting but its statement takes no lock`) };
