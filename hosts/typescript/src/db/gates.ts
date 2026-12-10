@@ -66,7 +66,22 @@ export interface DbGatesOptions extends StepSchedulerOptions {
    * (Ring 3), because only the gates choose when the next statement goes to the server.
    */
   readonly lockSettleMs?: number;
+  /** The real time and timers the gates run on (default: the raw primitives). A test of the gates passes a clock it advances itself. */
+  readonly clock?: GatesClock;
 }
+
+export interface GatesClock {
+  /** Real ms, from any fixed start. */
+  now(): number;
+  setTimeout(run: () => void, ms: number): unknown;
+  clearTimeout(timer: unknown): void;
+}
+
+const rawClock: GatesClock = {
+  now: raw.dateNow,
+  setTimeout: (run, ms) => raw.setTimeout(run, ms),
+  clearTimeout: (timer) => raw.clearTimeout(timer as ReturnType<typeof raw.setTimeout>),
+};
 
 /** One `takeEvents` entry: a statement or gate the gates released, saw waiting, or ended. */
 export interface DbGateEvent {
@@ -153,6 +168,7 @@ export class DbGates implements HostScheduler {
   private readonly weightSettleMs: number;
   private readonly deadlockGraceMs: number;
   private readonly lockSettleMs: number;
+  private readonly clock: GatesClock;
   private readonly taskContext = new AsyncLocalStorage<string>();
   private readonly stallListeners = new Set<(outcome: SchedulerSettle | null) => void>();
   private readonly conns: ConnState[] = [];
@@ -164,7 +180,7 @@ export class DbGates implements HostScheduler {
   private pseudoCount = 0;
   private activity = 0;
   private activityWaiters: Array<() => void> = [];
-  private readonly timerHandles = new Set<ReturnType<typeof raw.setTimeout>>();
+  private readonly timerHandles = new Set<unknown>();
   private driver: Promise<Outcome> | null = null;
   private generation = 0;
   /** Bumped whenever a sent statement completes: a probe result from before then is stale. */
@@ -201,6 +217,7 @@ export class DbGates implements HostScheduler {
     this.weightSettleMs = opts.weightSettleMs ?? 50;
     this.deadlockGraceMs = opts.deadlockGraceMs ?? 250;
     this.lockSettleMs = opts.lockSettleMs ?? 0;
+    this.clock = opts.clock ?? rawClock;
   }
 
   /** Registers a physical connection; names it `c1`, `c2`, … in registration order. */
@@ -266,7 +283,7 @@ export class DbGates implements HostScheduler {
 
   /** Tracks I/O the gates must wait for before any choice point (a connection handshake). */
   track<T>(key: string, work: PromiseLike<T>): Promise<T> {
-    const tracked: TrackedIo = { key, since: raw.dateNow(), done: false };
+    const tracked: TrackedIo = { key, since: this.clock.now(), done: false };
     this.tracks.add(tracked);
     this.bump();
     const promise = Promise.resolve(work);
@@ -557,7 +574,7 @@ export class DbGates implements HostScheduler {
   private sendItem(item: GatedItem): void {
     const conn = item.conn;
     item.state = "inflight";
-    item.sentAt = raw.dateNow();
+    item.sentAt = this.clock.now();
     conn.inflight = item;
     if (item.gated) this.emit({ name: "db.release", data: eventData(item) });
     try {
@@ -583,7 +600,7 @@ export class DbGates implements HostScheduler {
     // It also reset every in-flight statement's sentAt, which hid one that never answers from the
     // I/O deadline.
     if (error !== undefined || (item.sql !== undefined && this.dialect.endsTransaction(item.sql))) {
-      const now = raw.dateNow();
+      const now = this.clock.now();
       for (const conn of this.conns) {
         if (conn.inflight === null) continue;
         conn.inflight.waiting = false;
@@ -692,7 +709,7 @@ export class DbGates implements HostScheduler {
         if (blocked.length > 0) {
           // Never manufacture a timeout while only observing: a genuine wait is named when its
           // deadline passes, not rewritten to a 1205 the schedule did not choose.
-          const now = raw.dateNow();
+          const now = this.clock.now();
           const overdue = blocked.filter((item) => now - item.sentAt >= this.ioDeadlineMs);
           if (overdue.length > 0) {
             return { kind: "io", pendingIo: overdue.map((item) => this.waitDescription(item)) };
@@ -753,7 +770,7 @@ export class DbGates implements HostScheduler {
       if (!this.driving && !this.observing) return { kind: "paused" };
       const units = this.units();
       const statements = this.inflightStatements().length;
-      const now = raw.dateNow();
+      const now = this.clock.now();
       const overdue = units.filter((unit) => !unit.waiting && now - unit.since >= this.ioDeadlineMs);
       if (overdue.length > 0) return { kind: "io", pendingIo: overdue.map((unit) => unit.label) };
       // A completion since the last probe may have released a lock a statement is still marked
@@ -766,13 +783,13 @@ export class DbGates implements HostScheduler {
       if (statements > 0 && this.waitingStatements().length > 0 && this.completionGen !== this.polledCompletionGen) {
         const out = await this.poll(gen);
         if (out.kind !== "ok") return out;
-        nextPoll = raw.dateNow() + this.pollMs;
+        nextPoll = this.clock.now() + this.pollMs;
         continue;
       }
       if (statements > 0 && now >= nextPoll) {
         const out = await this.poll(gen);
         if (out.kind !== "ok") return out;
-        nextPoll = raw.dateNow() + this.pollMs;
+        nextPoll = this.clock.now() + this.pollMs;
         continue;
       }
       if (units.some((unit) => !unit.waiting)) {
@@ -780,7 +797,7 @@ export class DbGates implements HostScheduler {
         continue;
       }
       if (this.cycleBlocked()) {
-        await this.waitActivityOr(Math.max(0, nextPoll - raw.dateNow()));
+        await this.waitActivityOr(Math.max(0, nextPoll - this.clock.now()));
         continue;
       }
       await rawMacrotask();
@@ -825,12 +842,12 @@ export class DbGates implements HostScheduler {
       const was = item.waiting;
       item.waiting = !item.interrupted && serverId !== undefined && waiting.has(serverId);
       if (item.waiting && !was) {
-        item.waitingSince = raw.dateNow();
+        item.waitingSince = this.clock.now();
         this.emit({ name: "db.wait", data: eventData(item) }, conn);
       } else if (!item.waiting) {
         // A wait that ended (an autocommit statement or a DDL may have released its lock): the
         // statement runs again and gets a fresh I/O deadline from now.
-        if (was) item.sentAt = raw.dateNow();
+        if (was) item.sentAt = this.clock.now();
         item.waitingSince = null;
       }
     }
@@ -838,12 +855,12 @@ export class DbGates implements HostScheduler {
     this.lastEdges = edges;
     this.cycle = hasCycle(edges);
     if (!this.cycle) this.cycleSince = null;
-    else if (this.cycleSince === null) this.cycleSince = raw.dateNow();
+    else if (this.cycleSince === null) this.cycleSince = this.clock.now();
     return { kind: "ok" };
   }
 
   private cycleBlocked(): boolean {
-    return this.cycle && this.cycleSince !== null && raw.dateNow() - this.cycleSince < this.deadlockGraceMs;
+    return this.cycle && this.cycleSince !== null && this.clock.now() - this.cycleSince < this.deadlockGraceMs;
   }
 
   /**
@@ -857,7 +874,7 @@ export class DbGates implements HostScheduler {
     if (waiting.length < 2) return 0;
     let newest = -Infinity;
     for (const item of waiting) newest = Math.max(newest, item.waitingSince ?? item.sentAt);
-    const age = raw.dateNow() - newest;
+    const age = this.clock.now() - newest;
     return age >= this.weightSettleMs ? 0 : this.weightSettleMs - age;
   }
 
@@ -872,13 +889,13 @@ export class DbGates implements HostScheduler {
     if (sameMembers(waiters, this.lockWaiters) && sameMembers(members, this.lockEdges)) return;
     this.lockWaiters = waiters;
     this.lockEdges = members;
-    this.lockChangedAt = raw.dateNow();
+    this.lockChangedAt = this.clock.now();
   }
 
   /** How long a parked statement must still be held while a statement waits on a lock. */
   private lockSettleRemaining(): number {
     if (this.lockSettleMs <= 0 || this.waitingStatements().length === 0) return 0;
-    return Math.max(0, this.lockChangedAt + this.lockSettleMs - raw.dateNow());
+    return Math.max(0, this.lockChangedAt + this.lockSettleMs - this.clock.now());
   }
 
   /** Step 3: every sent statement waits on a lock and nothing is runnable. */
@@ -900,7 +917,7 @@ export class DbGates implements HostScheduler {
     victim.interrupted = true;
     victim.waiting = false;
     victim.waitingSince = null;
-    victim.sentAt = raw.dateNow();
+    victim.sentAt = this.clock.now();
     this.cycle = false;
     this.cycleSince = null;
     this.lastEdges = [];
@@ -969,10 +986,10 @@ export class DbGates implements HostScheduler {
         if (settled) return;
         settled = true;
         this.timerHandles.delete(timer);
-        raw.clearTimeout(timer);
+        this.clock.clearTimeout(timer);
         resolve();
       };
-      const timer = raw.setTimeout(finish, ms);
+      const timer = this.clock.setTimeout(finish, ms);
       this.timerHandles.add(timer);
       this.activityWaiters.push(finish);
     });
@@ -981,7 +998,7 @@ export class DbGates implements HostScheduler {
   private clearTimers(): void {
     const waiters = this.activityWaiters;
     this.activityWaiters = [];
-    for (const timer of this.timerHandles) raw.clearTimeout(timer);
+    for (const timer of this.timerHandles) this.clock.clearTimeout(timer);
     this.timerHandles.clear();
     for (const wake of waiters) wake();
   }
