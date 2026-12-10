@@ -18,6 +18,7 @@ const TURNS = 25;
 
 type Edge = readonly [string, string];
 
+const CYCLE: Edge[] = [["a", "c"], ["c", "a"]];
 
 /** A clock that moves only when the test calls `to`. Its timers fire in fake time. */
 function fakeClock() {
@@ -464,6 +465,41 @@ describe("DbGates lockSettleMs", () => {
         t.lock.report([]);
         await t.clock.to(deadline);
         expect(settle.outcome).toBeUndefined();
+      }),
+    TIMEOUT,
+  );
+
+  test(
+    "a wait-for cycle at the deadline of the hold keeps its whole grace",
+    () =>
+      // Catches: the deadline of the hold cuts the deadlock grace short
+      inRounds({ lockSettleMs: SETTLE, ioDeadlineMs: BUDGET }, async (t) => {
+        const { first, deadline, settle } = await startHold(t);
+        await churn(t, first, deadline - 24);
+        t.submit(t.c, { gated: false });
+        const graceEnd = (await t.show(["a", "c"], CYCLE)) + GRACE;
+        await t.clock.to(graceEnd - 1);
+        expect(settle.outcome).toBeUndefined();
+        await t.clock.to(graceEnd);
+        expect(settle.outcome).toMatchObject({ settled: false, reason: "io" });
+        expect(settle.outcome!.pendingIo[0]).toMatch(/^c2: SELECT k FOR UPDATE is held by lockSettleMs/);
+      }),
+    TIMEOUT,
+  );
+
+  test(
+    "a wait-for cycle that starts after the deadline of the hold gets no grace",
+    () =>
+      // Catches: each cycle defers the stall, also one that starts late
+      inRounds({ lockSettleMs: SETTLE, ioDeadlineMs: BUDGET }, async (t) => {
+        const { first, deadline, settle } = await startHold(t);
+        await churn(t, first, deadline - 5);
+        await t.show([]);
+        await t.clock.to(deadline + 5);
+        expect(settle.outcome).toBeUndefined();
+        t.submit(t.c, { gated: false });
+        await t.show(["a", "c"], CYCLE);
+        expect(settle.outcome).toMatchObject({ settled: false, reason: "io" });
       }),
     TIMEOUT,
   );

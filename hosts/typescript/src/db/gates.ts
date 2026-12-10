@@ -67,6 +67,7 @@ export interface DbGatesOptions extends StepSchedulerOptions {
    *
    * A wait graph that keeps changing would hold a statement for ever, so the hold has one deadline
    * of `ioDeadlineMs` from the first time it blocks a release: past it, settle reports no-quiet.
+   * A wait-for cycle that is there at the deadline keeps its `deadlockGraceMs` first.
    */
   readonly lockSettleMs?: number;
   /** The real time and timers the gates run on (default: the raw primitives). A test of the gates passes a clock it advances itself. */
@@ -922,7 +923,12 @@ export class DbGates implements HostScheduler {
   private heldTooLong(): string[] | null {
     if (this.lockSettleRemaining() <= 0) return null;
     const now = this.clock.now();
-    const held = this.parkedItems().filter((item) => item.heldSince !== null && now - item.heldSince >= this.ioDeadlineMs);
+    const held = this.parkedItems().filter((item) => {
+      if (item.heldSince === null) return false;
+      const deadline = item.heldSince + this.ioDeadlineMs;
+      // A cycle that is there at the deadline keeps its grace: the server is still breaking it.
+      return now >= deadline && !(this.cycleBlocked() && this.cycleSince! <= deadline);
+    });
     if (held.length === 0) return null;
     const blockers = this.inflightStatements()
       .map((item) => (item.waiting ? this.waitDescription(item) : `${item.label} is in flight`))
