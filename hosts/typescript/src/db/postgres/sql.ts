@@ -237,7 +237,6 @@ function lockClauseAt(tokens: readonly SqlToken[], at: number): string | undefin
 /** The words that can stand between a verb and its relation. */
 const BEFORE_RELATION = new Set(["INTO", "FROM", "TABLE", "IF", "EXISTS", "ONLY"]);
 const RELATION_VERBS = new Set(["INSERT", "UPDATE", "DELETE", "MERGE", "LOCK", "TRUNCATE", "ALTER"]);
-const MAIN_VERBS = new Set(["SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "VALUES", "TABLE"]);
 
 /** The relation named at `start`, after the words and the `ONLY (` that can precede it. */
 function relationAt(tokens: readonly SqlToken[], start: number): string | undefined {
@@ -247,18 +246,18 @@ function relationAt(tokens: readonly SqlToken[], start: number): string | undefi
 }
 
 /** The name of the first function that the statement calls after its verb. */
-function firstCall(tokens: readonly SqlToken[], verb: number): string | undefined {
-  for (let i = verb + 1; i < tokens.length - 1; i++) {
+function firstCall(tokens: readonly SqlToken[]): string | undefined {
+  for (let i = 1; i < tokens.length - 1; i++) {
     if (isName(tokens[i]) && isPunct(tokens[i + 1], "(")) return tokens[i]!.text;
   }
   return undefined;
 }
 
-function summarizeSelect(tokens: readonly SqlToken[], verb: number): string {
+function summarizeSelect(tokens: readonly SqlToken[]): string {
   let hasFrom = false;
   let relation: string | undefined;
   let lock: string | undefined;
-  for (const [i, token] of topLevel(tokens, matchParens(tokens), verb)) {
+  for (const [i, token] of topLevel(tokens)) {
     if (upper(token) === "FROM" && upper(tokens[i - 1]) !== "DISTINCT") {
       hasFrom = true;
       // A subquery gives no name here: `FROM (SELECT ...)`.
@@ -266,17 +265,54 @@ function summarizeSelect(tokens: readonly SqlToken[], verb: number): string {
     }
     lock ??= lockClauseAt(tokens, i);
   }
-  const subject = hasFrom ? relation : firstCall(tokens, verb);
+  const subject = hasFrom ? relation : firstCall(tokens);
   return ["SELECT", subject, lock].filter((part) => part !== undefined).join(" ");
 }
 
-/** The main statement of a `WITH` query: the first top-level verb that does not name a CTE. */
-function mainVerb(tokens: readonly SqlToken[]): number {
-  for (const [i, token] of topLevel(tokens, matchParens(tokens), 1)) {
-    const before = tokens[i - 1];
-    if (MAIN_VERBS.has(upper(token)) && !isPunct(before, ",") && !["WITH", "RECURSIVE"].includes(upper(before))) return i;
-  }
-  return 0;
+/**
+ * Reads the `WITH` list at `at`: where each CTE statement starts, and where the main statement
+ * starts. Returns undefined when the list does not have the grammar's shape. The words are read by
+ * their position, because a column can be named `delete`, `set` or `using`.
+ */
+function parseWith(
+  tokens: readonly SqlToken[],
+  close: number[],
+  at: number,
+): { bodies: number[]; main: number } | undefined {
+  let i = at + 1;
+  const take = (...words: string[]) => words.includes(upper(tokens[i])) && ++i > 0;
+  const name = () => isName(tokens[i]) && ++i > 0;
+  const comma = () => isPunct(tokens[i], ",") && ++i > 0;
+  const names = () => {
+    do if (!name()) return false;
+    while (comma());
+    return true;
+  };
+  const group = () => {
+    if (!isPunct(tokens[i], "(") || close[i] === tokens.length) return false;
+    i = close[i]! + 1;
+    return true;
+  };
+
+  const bodies: number[] = [];
+  take("RECURSIVE");
+  do {
+    if (!name() || (isPunct(tokens[i], "(") && !group()) || !take("AS")) return undefined;
+    take("NOT");
+    take("MATERIALIZED");
+    bodies.push(i + 1);
+    if (!group()) return undefined;
+    if (take("SEARCH") && !(take("BREADTH", "DEPTH") && take("FIRST") && take("BY") && names() && take("SET") && name())) {
+      return undefined;
+    }
+    if (take("CYCLE")) {
+      if (!(names() && take("SET") && name())) return undefined;
+      // `TO value DEFAULT value`: the values are constants of any type.
+      if (take("TO")) while (i < tokens.length && upper(tokens[i]) !== "USING") i++;
+      if (!(take("USING") && name())) return undefined;
+    }
+  } while (comma());
+  return { bodies, main: i };
 }
 
 /** The index of the first token at or after `i` that does not open a parenthesis. */
@@ -285,16 +321,13 @@ function afterParens(tokens: readonly SqlToken[], i = 0): number {
   return i;
 }
 
-const verbIndex = (tokens: readonly SqlToken[]): number => (upper(tokens[0]) === "WITH" ? mainVerb(tokens) : 0);
-
-/** The summary of a statement that does not start with a parenthesis. */
+/** The summary of a statement that starts with its verb. */
 function summarizeVerb(tokens: readonly SqlToken[]): string {
-  const verb = verbIndex(tokens);
-  const keyword = upper(tokens[verb]);
+  const keyword = upper(tokens[0]);
   if (keyword === "") return "STATEMENT";
-  if (keyword === "SELECT") return summarizeSelect(tokens, verb);
+  if (keyword === "SELECT") return summarizeSelect(tokens);
   if (RELATION_VERBS.has(keyword)) {
-    const relation = relationAt(tokens, verb + 1);
+    const relation = relationAt(tokens, 1);
     return relation === undefined ? keyword : `${keyword} ${relation}`;
   }
   if (keyword === "START") return "BEGIN";
@@ -317,14 +350,21 @@ function lockClauses(tokens: readonly SqlToken[], close: number[], start: number
 
 function summarizeStatement(tokens: readonly SqlToken[]): string {
   const close = matchParens(tokens);
-  const start = afterParens(tokens);
+  let start = 0;
   let end = tokens.length;
   // `(SELECT ...) FOR UPDATE`: the clauses after a query group belong to the query in it.
   const outer: string[][] = [];
-  for (let i = 0; i < start; i++) {
-    const closed = Math.min(close[i]!, end);
-    outer.push(lockClauses(tokens, close, closed + 1, end));
-    end = closed;
+  for (;;) {
+    if (isPunct(tokens[start], "(")) {
+      const closed = Math.min(close[start]!, end);
+      outer.push(lockClauses(tokens, close, closed + 1, end));
+      end = closed;
+      start++;
+      continue;
+    }
+    const list = upper(tokens[start]) === "WITH" ? parseWith(tokens, close, start) : undefined;
+    if (list === undefined) break;
+    start = list.main;
   }
   const summary = summarizeVerb(tokens.slice(start, end));
   return [summary, ...outer.reverse().flat()].join(" ");
@@ -337,9 +377,6 @@ function summarizeSql(sql: string): string {
 
 /** The statements that take no lock. `SET CONSTRAINTS` is not one: it can run deferred checks. */
 const NO_LOCK_VERBS = new Set(["BEGIN", "START", "SET", "SHOW", "SAVEPOINT", "RELEASE"]);
-/** Words that mean a `SELECT` writes: data-changing CTEs and `SELECT INTO`. */
-const WRITE_WORDS = new Set(["INSERT", "UPDATE", "DELETE", "MERGE", "INTO"]);
-
 /** The advisory lock functions that wait. The `try` and unlock functions never do. */
 const BLOCKING_LOCKS = new Set(
   ["pg_advisory_lock", "pg_advisory_lock_shared", "pg_advisory_xact_lock", "pg_advisory_xact_lock_shared"],
@@ -350,13 +387,40 @@ function callsBlockingLock(tokens: readonly SqlToken[], at: number): boolean {
   return isName(token) && isPunct(tokens[at + 1], "(") && BLOCKING_LOCKS.has(nameOf(token));
 }
 
+/**
+ * True when the statement and each CTE statement start as a read. A CTE statement can also be
+ * `VALUES` or `TABLE`. A write can stand only at one of these starts, or in `SELECT INTO`.
+ */
+function startsAsRead(tokens: readonly SqlToken[]): boolean {
+  const close = matchParens(tokens);
+  const pending: [at: number, isCte: boolean][] = [[0, false]];
+  for (let next = pending.pop(); next !== undefined; next = pending.pop()) {
+    const [at, isCte] = next;
+    const start = afterParens(tokens, at);
+    const verb = upper(tokens[start]);
+    if (verb === "WITH") {
+      const list = parseWith(tokens, close, start);
+      if (list === undefined) return false;
+      for (const body of list.bodies) pending.push([body, true]);
+      pending.push([list.main, isCte]);
+    } else if (verb !== "SELECT" && !(isCte && (verb === "VALUES" || verb === "TABLE"))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** `INTO` after `AS` or `.` is a name. Anywhere else in a read, it creates a table. */
+function selectsInto(tokens: readonly SqlToken[], at: number): boolean {
+  return upper(tokens[at]) === "INTO" && upper(tokens[at - 1]) !== "AS" && !isPunct(tokens[at - 1], ".");
+}
+
 function takesNoLock(statement: readonly SqlToken[]): boolean {
-  const tokens = statement.slice(afterParens(statement));
-  const keyword = upper(tokens[verbIndex(tokens)]);
-  if (NO_LOCK_VERBS.has(keyword)) return upper(tokens[1]) !== "CONSTRAINTS";
-  // The lock scan reads the whole statement: a clause can follow the closing parenthesis.
-  return keyword === "SELECT" && !statement.some((token, i) =>
-    WRITE_WORDS.has(upper(token)) ||
+  const keyword = upper(statement[0]);
+  if (NO_LOCK_VERBS.has(keyword)) return upper(statement[1]) !== "CONSTRAINTS";
+  // The lock scan reads the whole statement: a clause can follow a closing parenthesis.
+  return startsAsRead(statement) && !statement.some((_token, i) =>
+    selectsInto(statement, i) ||
     lockClauseAt(statement, i) !== undefined ||
     callsBlockingLock(statement, i));
 }

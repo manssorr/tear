@@ -299,3 +299,30 @@ test("a BEGIN ATOMIC routine body stays in one statement through its END", () =>
   ]);
   expectTable(summarizeSql, [[`${routine}; COMMIT`, "CREATE; COMMIT"]]);
 });
+
+test("a name that spells a command is not read as a command", () => {
+  // Catches: the verb scan takes the first command word after WITH, also when it names a column
+  const cycle = "WITH RECURSIVE t(id) AS (SELECT 1 UNION ALL SELECT id FROM t) CYCLE id SET delete USING path SELECT * FROM t";
+  const search = "WITH RECURSIVE t(id) AS (SELECT 1) SEARCH DEPTH FIRST BY id, n SET update " +
+    "CYCLE id SET c TO 'y' DEFAULT 'n' USING insert SELECT * FROM t";
+  expectTable(summarizeSql, [
+    [cycle, "SELECT t"],
+    [search, "SELECT t"],
+    ["WITH x AS (SELECT 1) (SELECT * FROM x)", "SELECT x"],
+    ["WITH x AS NOT MATERIALIZED (SELECT 1) (SELECT * FROM x) FOR UPDATE", "SELECT x FOR UPDATE"],
+  ]);
+  expectTable(canWaitOnLock, [
+    [cycle, false],
+    [search, false],
+    ["SELECT 1 AS delete", false],
+    ["SELECT t.into, 1 AS into, update, insert, merge FROM t", false],
+    ["WITH update AS (VALUES (1)) SELECT * FROM update", false],
+    ["WITH x AS (SELECT 1) (SELECT * FROM x)", false],
+
+    ["WITH a AS (SELECT 1), b AS (UPDATE t SET n = 1 RETURNING n) SELECT * FROM a", true],
+    ["WITH a AS (SELECT 1), b AS (WITH c AS (DELETE FROM t RETURNING id) SELECT * FROM c) SELECT * FROM b", true],
+    ["WITH a AS (SELECT 1) DELETE FROM t", true],
+    [`SELECT 1 AS "delete" INTO copy`, true],
+    ["(SELECT 1 INTO copy)", true],
+  ]);
+});
