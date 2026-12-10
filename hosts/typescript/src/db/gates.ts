@@ -67,7 +67,7 @@ export interface DbGatesOptions extends StepSchedulerOptions {
    *
    * A wait graph that keeps changing would hold a statement for ever, so the hold has one deadline
    * of `ioDeadlineMs` from the first time it blocks a release: past it, settle reports no-quiet.
-   * A wait-for cycle that is there at the deadline keeps its `deadlockGraceMs` first.
+   * With a wait-for cycle at the deadline, the deadline moves one time, `deadlockGraceMs` later.
    */
   readonly lockSettleMs?: number;
 }
@@ -115,6 +115,8 @@ interface GatedItem {
   waitingSince: number | null;
   /** When `lockSettleMs` first held this parked statement back since the last release, or null. */
   heldSince: number | null;
+  /** Whether a cycle moved the deadline of that hold. */
+  holdExtended: boolean;
 }
 
 interface ConnState {
@@ -265,6 +267,7 @@ export class DbGatesCore implements HostScheduler {
       sentAt: 0,
       waitingSince: null,
       heldSince: null,
+      holdExtended: false,
       resolveGate: undefined,
       rejectGate: undefined,
     };
@@ -532,6 +535,7 @@ export class DbGatesCore implements HostScheduler {
       sentAt: 0,
       waitingSince: null,
       heldSince: null,
+      holdExtended: false,
     };
     const handle: StatementHandle = {
       done: (error?: string) => this.complete(item, error),
@@ -923,8 +927,11 @@ export class DbGatesCore implements HostScheduler {
     const held = this.parkedItems().filter((item) => {
       if (item.heldSince === null) return false;
       const deadline = item.heldSince + this.ioDeadlineMs;
-      // A cycle that is there at the deadline keeps its grace: the server is still breaking it.
-      return now >= deadline && !(this.cycleBlocked() && this.cycleSince! <= deadline);
+      if (now < deadline) return false;
+      // The server may be breaking this cycle. One extension, counted from the deadline and not
+      // from the cycle's start, which any transaction end clears: no later event moves it.
+      if (this.cycle) item.holdExtended = true;
+      return now >= deadline + (item.holdExtended ? this.deadlockGraceMs : 0);
     });
     if (held.length === 0) return null;
     const blockers = this.inflightStatements()
@@ -935,7 +942,10 @@ export class DbGatesCore implements HostScheduler {
 
   private endHold(): void {
     if (this.lockSettleMs <= 0) return;
-    for (const item of this.parkedItems()) item.heldSince = null;
+    for (const item of this.parkedItems()) {
+      item.heldSince = null;
+      item.holdExtended = false;
+    }
   }
 
   /** Step 3: every sent statement waits on a lock and nothing is runnable. */

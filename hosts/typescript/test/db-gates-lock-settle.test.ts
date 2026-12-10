@@ -172,6 +172,15 @@ async function inRounds(opts: DbGatesOptions, body: (t: Trial) => Promise<void>)
   }
 }
 
+/** `startHold`, then a cycle between `a` and `c` that is there at the hold's deadline. */
+async function startCycleHold(t: Trial) {
+  const hold = await startHold(t);
+  await churn(t, hold.first, hold.deadline - 24);
+  const other = t.submit(t.c, { gated: false });
+  await t.show(["a", "c"], CYCLE);
+  return { ...hold, other, extended: hold.deadline + GRACE };
+}
+
 /** The statement is held up to the millisecond before `time` and sent at `time`. */
 async function expectSentAt(t: Trial, statement: Sent, time: number): Promise<void> {
   await t.clock.to(time - 1);
@@ -450,17 +459,59 @@ describe("DbGates lockSettleMs", () => {
   );
 
   test(
-    "a wait-for cycle at the deadline of the hold keeps its whole grace",
+    "an unrelated COMMIT before or after the deadlock reply gives the same result",
+    async () => {
+      // Catches: the extension depends on the cycle's start time, which a COMMIT clears
+      for (const commitFirst of [true, false]) {
+        await inRounds({ lockSettleMs: SETTLE, ioDeadlineMs: BUDGET }, async (t) => {
+          const unrelated = t.open("e");
+          const { waiter, parked, deadline, other, settle } = await startCycleHold(t);
+          await t.clock.to(deadline + 2);
+          const commit = async (): Promise<void> => {
+            t.submit(unrelated, { sql: "COMMIT", gated: false }).handle.done();
+            await t.clock.to(t.clock.now() + 2);
+          };
+          // The server breaks the deadlock: `a` gets the error, and `c` gets the lock.
+          const reply = async (): Promise<void> => {
+            t.lock.report([]);
+            waiter.handle.done("40P01");
+            other.handle.done();
+            await t.clock.to(t.clock.now() + 2);
+          };
+          for (const step of commitFirst ? [commit, reply] : [reply, commit]) await step();
+          parked.handle.done();
+          await t.clock.to(t.clock.now() + 2);
+          expect(settle.outcome).toMatchObject({ settled: true, reason: "idle" });
+        });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a cycle at the deadline of the hold that ends inside the extension is no stall",
     () =>
-      // Catches: the deadline of the hold cuts the deadlock grace short
+      // Catches: no probe at the extended deadline, so the stall rests on a cycle that has ended
       inRounds({ lockSettleMs: SETTLE, ioDeadlineMs: BUDGET }, async (t) => {
-        const { first, deadline, settle } = await startHold(t);
-        await churn(t, first, deadline - 24);
-        t.submit(t.c, { gated: false });
-        const graceEnd = (await t.show(["a", "c"], CYCLE)) + GRACE;
-        await t.clock.to(graceEnd - 1);
+        const { extended, settle } = await startCycleHold(t);
+        await t.clock.to(extended - 1);
         expect(settle.outcome).toBeUndefined();
-        await t.clock.to(graceEnd);
+        t.lock.report([]);
+        await t.clock.to(extended + 20);
+        expect(settle.outcome).toBeUndefined();
+      }),
+    TIMEOUT,
+  );
+
+  test(
+    "a cycle that lasts past the extension is a stall at the extended deadline",
+    () =>
+      // Catches: the extension counted from the cycle's start, or a second extension
+      inRounds({ lockSettleMs: SETTLE, ioDeadlineMs: BUDGET }, async (t) => {
+        const { extended, settle } = await startCycleHold(t);
+        await t.clock.to(extended - 1);
+        expect(settle.outcome).toBeUndefined();
+        await t.clock.to(extended);
         expect(settle.outcome).toMatchObject({ settled: false, reason: "io" });
         expect(settle.outcome!.pendingIo[0]).toMatch(/^c2: SELECT k FOR UPDATE is held by lockSettleMs/);
       }),
@@ -468,16 +519,15 @@ describe("DbGates lockSettleMs", () => {
   );
 
   test(
-    "a wait-for cycle that starts after the deadline of the hold gets no grace",
+    "a cycle that appears after the extended deadline gets no further extension",
     () =>
-      // Catches: each cycle defers the stall, also one that starts late
+      // Catches: each cycle extends the deadline again
       inRounds({ lockSettleMs: SETTLE, ioDeadlineMs: BUDGET }, async (t) => {
-        const { first, deadline, settle } = await startHold(t);
-        await churn(t, first, deadline - 5);
-        await t.show([]);
-        await t.clock.to(deadline + 5);
+        const { deadline, extended, settle } = await startCycleHold(t);
+        await t.clock.to(deadline + 20);
+        t.lock.report([]);
+        await t.clock.to(extended + 5);
         expect(settle.outcome).toBeUndefined();
-        t.submit(t.c, { gated: false });
         await t.show(["a", "c"], CYCLE);
         expect(settle.outcome).toMatchObject({ settled: false, reason: "io" });
       }),
