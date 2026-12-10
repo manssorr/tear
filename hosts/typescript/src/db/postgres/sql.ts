@@ -1,0 +1,283 @@
+/** PostgreSQL SQL text rules for the database gates. Pure functions on strings; none of them throws. */
+import type { SqlDialect } from "../types.ts";
+
+export interface SqlToken {
+  /** `word` is a keyword or an unquoted identifier; `quoted` is a `"..."` identifier; `param` is `$1`. */
+  readonly kind: "word" | "quoted" | "string" | "param" | "punct";
+  /** The content, without quotes. A string keeps its backslash sequences as written. */
+  readonly text: string;
+}
+
+// A `$` can continue a word (`a$b$`), but at the start it opens a parameter or a dollar quote.
+const WORD = /[A-Za-z0-9_\u0080-\uffff][A-Za-z0-9_$\u0080-\uffff]*/y;
+const PARAM = /\$[0-9]+/y;
+const DOLLAR_QUOTE = /\$(?:[A-Za-z_\u0080-\uffff][A-Za-z0-9_\u0080-\uffff]*)?\$/y;
+// A string continues in the next quoted part when only blanks and `--` comments, with at least one
+// new line, stand between them. An `E` string keeps its backslash rule there. Each comment ends at a
+// new line, so the pattern can match in one way only and does not backtrack over a run of dashes.
+const STRING_CONTINUES = /[ \t\f\v]*(?:--[^\n\r]*)?[\n\r](?:[ \t\n\r\f\v]|--[^\n\r]*[\n\r])*'/y;
+
+function matchAt(pattern: RegExp, sql: string, at: number): string | undefined {
+  pattern.lastIndex = at;
+  return pattern.exec(sql)?.[0];
+}
+
+/** The text of the string or quoted name that opens at `at`, and the index after it. */
+function readQuoted(sql: string, at: number, escapes: boolean): { text: string; end: number } {
+  const quote = sql[at]!;
+  let text = "";
+  let i = at + 1;
+  while (i < sql.length) {
+    if (escapes && sql[i] === "\\") {
+      text += sql.slice(i, i + 2);
+      i += 2;
+    } else if (sql[i] !== quote) {
+      text += sql[i++];
+    } else if (sql[i + 1] === quote) {
+      text += quote;
+      i += 2;
+    } else {
+      const next = quote === "'" ? matchAt(STRING_CONTINUES, sql, i + 1) : undefined;
+      if (next === undefined) return { text, end: i + 1 };
+      i += 1 + next.length;
+    }
+  }
+  return { text, end: sql.length };
+}
+
+/** The index after the block comment that opens at `at`. Block comments nest. */
+function skipComment(sql: string, at: number): number {
+  let depth = 0;
+  let i = at;
+  while (i < sql.length) {
+    const pair = sql.slice(i, i + 2);
+    if (pair === "/*") depth++;
+    else if (pair === "*/") depth--;
+    else {
+      i++;
+      continue;
+    }
+    i += 2;
+    if (depth === 0) break;
+  }
+  return i;
+}
+
+/** Splits SQL into tokens and drops blanks and comments. Text that does not close runs to the end. */
+export function tokenizeSql(sql: string): SqlToken[] {
+  const tokens: SqlToken[] = [];
+  let i = 0;
+  while (i < sql.length) {
+    const char = sql[i]!;
+    if (char === "-" && sql[i + 1] === "-") {
+      while (i < sql.length && sql[i] !== "\n" && sql[i] !== "\r") i++;
+      continue;
+    }
+    if (char === "/" && sql[i + 1] === "*") {
+      i = skipComment(sql, i);
+      continue;
+    }
+    const escaped = (char === "e" || char === "E") && sql[i + 1] === "'";
+    if (escaped || char === "'" || char === '"') {
+      const { text, end } = readQuoted(sql, escaped ? i + 1 : i, escaped);
+      tokens.push({ kind: char === '"' ? "quoted" : "string", text });
+      i = end;
+      continue;
+    }
+    if (char === "$") {
+      const quote = matchAt(DOLLAR_QUOTE, sql, i);
+      if (quote !== undefined) {
+        const close = sql.indexOf(quote, i + quote.length);
+        tokens.push({ kind: "string", text: sql.slice(i + quote.length, close < 0 ? sql.length : close) });
+        i = close < 0 ? sql.length : close + quote.length;
+        continue;
+      }
+    }
+    const param = matchAt(PARAM, sql, i);
+    const word = param ?? matchAt(WORD, sql, i);
+    if (word !== undefined) {
+      tokens.push({ kind: param === undefined ? "word" : "param", text: word });
+      i += word.length;
+      continue;
+    }
+    if (!" \t\n\r\f\v".includes(char)) tokens.push({ kind: "punct", text: char });
+    i++;
+  }
+  return tokens;
+}
+
+/** The tokens of each statement in a text, split at the `;` outside all parentheses. */
+export function splitStatements(sql: string): SqlToken[][] {
+  const tokens = tokenizeSql(sql);
+  const statements: SqlToken[][] = [];
+  let start = 0;
+  for (const [i, token] of topLevel(tokens)) {
+    if (!isPunct(token, ";")) continue;
+    if (i > start) statements.push(tokens.slice(start, i));
+    start = i + 1;
+  }
+  if (tokens.length > start) statements.push(tokens.slice(start));
+  return statements;
+}
+
+const upper = (token: SqlToken | undefined): string => (token?.kind === "word" ? token.text.toUpperCase() : "");
+const isPunct = (token: SqlToken | undefined, text: string): boolean => token?.kind === "punct" && token.text === text;
+const isName = (token: SqlToken | undefined): boolean => token?.kind === "word" || token?.kind === "quoted";
+
+/** The tokens outside all parentheses, with their positions in `tokens`. */
+function* topLevel(tokens: readonly SqlToken[], start = 0): Iterable<[number, SqlToken]> {
+  let depth = 0;
+  for (let i = start; i < tokens.length; i++) {
+    const token = tokens[i]!;
+    if (isPunct(token, "(")) depth++;
+    else if (isPunct(token, ")")) depth = Math.max(0, depth - 1);
+    else if (depth === 0) yield [i, token];
+  }
+}
+
+/** A dotted name at `start`, and the index after it. The `public` schema and the quotes are dropped. */
+function qualifiedName(tokens: readonly SqlToken[], start: number): { name: string; end: number } | undefined {
+  if (!isName(tokens[start])) return undefined;
+  const parts = [tokens[start]!];
+  let end = start + 1;
+  while (isPunct(tokens[end], ".") && isName(tokens[end + 1])) {
+    parts.push(tokens[end + 1]!);
+    end += 2;
+  }
+  const first = parts[0]!;
+  const schema = first.kind === "word" ? first.text.toLowerCase() : first.text;
+  if (parts.length > 1 && schema === "public") parts.shift();
+  return { name: parts.map((part) => part.text).join("."), end };
+}
+
+/** The row lock strengths, as the words that follow `FOR`. */
+const LOCK_STRENGTHS = [["UPDATE"], ["NO", "KEY", "UPDATE"], ["SHARE"], ["KEY", "SHARE"]];
+
+/** The lock clause that starts at `at`, with its wait policy and without its `OF` list. */
+function lockClauseAt(tokens: readonly SqlToken[], at: number): string | undefined {
+  if (upper(tokens[at]) !== "FOR") return undefined;
+  const strength = LOCK_STRENGTHS.find((words) => words.every((word, n) => upper(tokens[at + 1 + n]) === word));
+  if (strength === undefined) return undefined;
+  let next = at + 1 + strength.length;
+  if (upper(tokens[next]) === "OF") {
+    do {
+      const name = qualifiedName(tokens, next + 1);
+      if (name === undefined) break;
+      next = name.end;
+    } while (isPunct(tokens[next], ","));
+  }
+  const clause = ["FOR", ...strength].join(" ");
+  if (upper(tokens[next]) === "NOWAIT") return `${clause} NOWAIT`;
+  if (upper(tokens[next]) === "SKIP" && upper(tokens[next + 1]) === "LOCKED") return `${clause} SKIP LOCKED`;
+  return clause;
+}
+
+/** The words that can stand between a verb and its relation. */
+const BEFORE_RELATION = new Set(["INTO", "FROM", "TABLE", "IF", "EXISTS", "ONLY"]);
+const RELATION_VERBS = new Set(["INSERT", "UPDATE", "DELETE", "MERGE", "LOCK", "TRUNCATE", "ALTER"]);
+const MAIN_VERBS = new Set(["SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "VALUES", "TABLE"]);
+
+/** The relation named at `start`, after the words and the `ONLY (` that can precede it. */
+function relationAt(tokens: readonly SqlToken[], start: number): string | undefined {
+  let i = start;
+  while (BEFORE_RELATION.has(upper(tokens[i])) || isPunct(tokens[i], "(")) i++;
+  return qualifiedName(tokens, i)?.name;
+}
+
+/** The name of the first function that the statement calls after its verb. */
+function firstCall(tokens: readonly SqlToken[], verb: number): string | undefined {
+  for (let i = verb + 1; i < tokens.length - 1; i++) {
+    if (isName(tokens[i]) && isPunct(tokens[i + 1], "(")) return tokens[i]!.text;
+  }
+  return undefined;
+}
+
+function summarizeSelect(tokens: readonly SqlToken[], verb: number): string {
+  let hasFrom = false;
+  let relation: string | undefined;
+  let lock: string | undefined;
+  for (const [i, token] of topLevel(tokens, verb)) {
+    if (upper(token) === "FROM" && upper(tokens[i - 1]) !== "DISTINCT") {
+      hasFrom = true;
+      // A subquery gives no name here: `FROM (SELECT ...)`.
+      if (!isPunct(tokens[i + 1], "(")) relation ??= relationAt(tokens, i + 1);
+    }
+    lock ??= lockClauseAt(tokens, i);
+  }
+  const subject = hasFrom ? relation : firstCall(tokens, verb);
+  return ["SELECT", subject, lock].filter((part) => part !== undefined).join(" ");
+}
+
+/** The main statement of a `WITH` query: the first top-level verb that does not name a CTE. */
+function mainVerb(tokens: readonly SqlToken[]): number {
+  for (const [i, token] of topLevel(tokens, 1)) {
+    const before = tokens[i - 1];
+    if (MAIN_VERBS.has(upper(token)) && !isPunct(before, ",") && !["WITH", "RECURSIVE"].includes(upper(before))) return i;
+  }
+  return 0;
+}
+
+/** A statement without its outer parentheses, which hide it from the depth-0 walk. */
+function unwrap(tokens: readonly SqlToken[]): readonly SqlToken[] {
+  const open = tokens.findIndex((token) => !isPunct(token, "("));
+  return open > 0 ? tokens.slice(open, -open) : tokens;
+}
+
+const verbIndex = (tokens: readonly SqlToken[]): number => (upper(tokens[0]) === "WITH" ? mainVerb(tokens) : 0);
+
+function summarizeStatement(statement: readonly SqlToken[]): string {
+  const tokens = unwrap(statement);
+  const verb = verbIndex(tokens);
+  const keyword = upper(tokens[verb]);
+  if (keyword === "") return "STATEMENT";
+  if (keyword === "SELECT") return summarizeSelect(tokens, verb);
+  if (RELATION_VERBS.has(keyword)) {
+    const relation = relationAt(tokens, verb + 1);
+    return relation === undefined ? keyword : `${keyword} ${relation}`;
+  }
+  if (keyword === "START") return "BEGIN";
+  if (keyword === "END") return "COMMIT";
+  if (keyword === "ROLLBACK" || keyword === "ABORT") {
+    return tokens.some((token) => upper(token) === "TO") ? "ROLLBACK TO SAVEPOINT" : "ROLLBACK";
+  }
+  return keyword;
+}
+
+/** One summary for each statement, in order. */
+function summarizeSql(sql: string): string {
+  return splitStatements(sql).map(summarizeStatement).join("; ") || "STATEMENT";
+}
+
+/** The statements that take no lock. `SET CONSTRAINTS` is not one: it can run deferred checks. */
+const NO_LOCK_VERBS = new Set(["BEGIN", "START", "SET", "SHOW", "SAVEPOINT", "RELEASE"]);
+/** Words that mean a `SELECT` writes: data-changing CTEs and `SELECT INTO`. */
+const WRITE_WORDS = new Set(["INSERT", "UPDATE", "DELETE", "MERGE", "INTO"]);
+
+function takesNoLock(statement: readonly SqlToken[]): boolean {
+  const tokens = unwrap(statement);
+  const keyword = upper(tokens[verbIndex(tokens)]);
+  if (NO_LOCK_VERBS.has(keyword)) return upper(tokens[1]) !== "CONSTRAINTS";
+  return keyword === "SELECT" && !tokens.some((token, i) =>
+    WRITE_WORDS.has(upper(token)) ||
+    lockClauseAt(tokens, i) !== undefined ||
+    (isName(token) && /^pg_advisory/i.test(token.text)));
+}
+
+/** True when in doubt: only a plain `SELECT` and the statements that take no lock are ruled out. */
+function canWaitOnLock(sql: string): boolean {
+  const statements = splitStatements(sql);
+  return statements.length === 0 || !statements.every(takesNoLock);
+}
+
+const END_VERBS = new Set(["COMMIT", "END", "ROLLBACK", "ABORT"]);
+
+/**
+ * True when any statement of the text ends a transaction or rolls back to a savepoint. The gates ask
+ * after the whole simple `Query` succeeded, so `UPDATE ...; COMMIT` and `COMMIT; BEGIN` both
+ * released locks.
+ */
+function endsTransaction(sql: string): boolean {
+  return splitStatements(sql).some((tokens) => END_VERBS.has(upper(tokens[0])));
+}
+
+export const postgresDialect: SqlDialect = { summarizeSql, canWaitOnLock, endsTransaction };
