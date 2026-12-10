@@ -257,3 +257,25 @@ test("a lock clause after a parenthesized query counts", () => {
     ["(SELECT * FROM accounts FOR SHARE) ORDER BY 1", "SELECT accounts FOR SHARE"],
   ]);
 });
+
+test("only a call of a blocking advisory lock function can wait", () => {
+  // Catches: any name that starts with pg_advisory counts, also where it is not called
+  expectTable(canWaitOnLock, [
+    ["SELECT pg_advisory_lock(1)", true],
+    ["SELECT pg_advisory_lock_shared(1)", true],
+    ["SELECT PG_Advisory_Xact_Lock (1) FROM accounts", true],
+    ["SELECT pg_advisory_xact_lock_shared(1)", true],
+    [`SELECT "pg_advisory_xact_lock"(1)`, true],
+    [`SELECT U&"pg\\005fadvisory_xact_lock"(13)`, true],
+    [`SELECT u&"pg\\+00005fadvisory_lock"(13)`, true],
+    [`SELECT U&"pg!005fadvisory_xact_lock" /* c */ UESCAPE '!' (13)`, true],
+
+    ["SELECT 1 AS pg_advisory_lock", false],
+    ["SELECT pg_advisory_lock FROM accounts", false],
+    [`SELECT "PG_ADVISORY_LOCK"(1)`, false],
+    ["SELECT pg_try_advisory_lock(1)", false],
+    ["SELECT pg_try_advisory_xact_lock_shared(1)", false],
+    ["SELECT pg_advisory_unlock(1), pg_advisory_unlock_all()", false],
+  ]);
+  expectTable(summarizeSql, [[`SELECT U&"pg\\005fadvisory_xact_lock"(13)`, "SELECT pg_advisory_xact_lock"]]);
+});

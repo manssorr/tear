@@ -63,9 +63,21 @@ function skipComment(sql: string, at: number): number {
   return i;
 }
 
+/** The name that a `U&"..."` identifier spells with its escape character. */
+function decodeUnicode(text: string, escape: string): string {
+  const mark = escape.replace(/[^A-Za-z0-9]/g, "\\$&");
+  const sequence = new RegExp(`${mark}(?:(${mark})|([0-9A-Fa-f]{4})|\\+([0-9A-Fa-f]{6}))`, "g");
+  return text.replace(sequence, (written, itself?: string, short?: string, long?: string) => {
+    if (itself !== undefined) return itself;
+    const code = Number.parseInt(short ?? long!, 16);
+    return code > 0x10ffff ? written : String.fromCodePoint(code);
+  });
+}
+
 /** Splits SQL into tokens and drops blanks and comments. Text that does not close runs to the end. */
 export function tokenizeSql(sql: string): SqlToken[] {
   const tokens: SqlToken[] = [];
+  const unicodeNames: number[] = [];
   let i = 0;
   while (i < sql.length) {
     const char = sql[i]!;
@@ -75,6 +87,13 @@ export function tokenizeSql(sql: string): SqlToken[] {
     }
     if (char === "/" && sql[i + 1] === "*") {
       i = skipComment(sql, i);
+      continue;
+    }
+    if ((char === "u" || char === "U") && sql[i + 1] === "&" && sql[i + 2] === '"') {
+      const { text, end } = readQuoted(sql, i + 2, false);
+      unicodeNames.push(tokens.length);
+      tokens.push({ kind: "quoted", text });
+      i = end;
       continue;
     }
     const escaped = (char === "e" || char === "E") && sql[i + 1] === "'";
@@ -103,6 +122,12 @@ export function tokenizeSql(sql: string): SqlToken[] {
     if (!" \t\n\r\f\v".includes(char)) tokens.push({ kind: "punct", text: char });
     i++;
   }
+  // `UESCAPE 'c'` follows its name, so the names are decoded last, from the end of the text.
+  for (const at of unicodeNames.reverse()) {
+    const given = upper(tokens[at + 1]) === "UESCAPE" && tokens[at + 2]?.kind === "string";
+    const text = decodeUnicode(tokens[at]!.text, given ? tokens[at + 2]!.text : "\\");
+    tokens.splice(at, given ? 3 : 1, { kind: "quoted", text });
+  }
   return tokens;
 }
 
@@ -123,6 +148,8 @@ export function splitStatements(sql: string): SqlToken[][] {
 const upper = (token: SqlToken | undefined): string => (token?.kind === "word" ? token.text.toUpperCase() : "");
 const isPunct = (token: SqlToken | undefined, text: string): boolean => token?.kind === "punct" && token.text === text;
 const isName = (token: SqlToken | undefined): boolean => token?.kind === "word" || token?.kind === "quoted";
+/** The name that the server looks up: it folds an unquoted name to lower case. */
+const nameOf = (token: SqlToken): string => (token.kind === "word" ? token.text.toLowerCase() : token.text);
 
 /** For each `(`, the index of its `)`, or the token count when it has none. */
 function matchParens(tokens: readonly SqlToken[]): number[] {
@@ -162,9 +189,7 @@ function qualifiedName(tokens: readonly SqlToken[], start: number): { name: stri
     parts.push(tokens[end + 1]!);
     end += 2;
   }
-  const first = parts[0]!;
-  const schema = first.kind === "word" ? first.text.toLowerCase() : first.text;
-  if (parts.length > 1 && schema === "public") parts.shift();
+  if (parts.length > 1 && nameOf(parts[0]!) === "public") parts.shift();
   return { name: parts.map((part) => part.text).join("."), end };
 }
 
@@ -296,6 +321,16 @@ const NO_LOCK_VERBS = new Set(["BEGIN", "START", "SET", "SHOW", "SAVEPOINT", "RE
 /** Words that mean a `SELECT` writes: data-changing CTEs and `SELECT INTO`. */
 const WRITE_WORDS = new Set(["INSERT", "UPDATE", "DELETE", "MERGE", "INTO"]);
 
+/** The advisory lock functions that wait. The `try` and unlock functions never do. */
+const BLOCKING_LOCKS = new Set(
+  ["pg_advisory_lock", "pg_advisory_lock_shared", "pg_advisory_xact_lock", "pg_advisory_xact_lock_shared"],
+);
+
+function callsBlockingLock(tokens: readonly SqlToken[], at: number): boolean {
+  const token = tokens[at]!;
+  return isName(token) && isPunct(tokens[at + 1], "(") && BLOCKING_LOCKS.has(nameOf(token));
+}
+
 function takesNoLock(statement: readonly SqlToken[]): boolean {
   const tokens = statement.slice(afterParens(statement));
   const keyword = upper(tokens[verbIndex(tokens)]);
@@ -304,7 +339,7 @@ function takesNoLock(statement: readonly SqlToken[]): boolean {
   return keyword === "SELECT" && !statement.some((token, i) =>
     WRITE_WORDS.has(upper(token)) ||
     lockClauseAt(statement, i) !== undefined ||
-    (isName(token) && /^pg_advisory/i.test(token.text)));
+    callsBlockingLock(statement, i));
 }
 
 /** True when in doubt: only a plain `SELECT` and the statements that take no lock are ruled out. */
