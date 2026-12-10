@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { DbGates, type DbGatesOptions, type GatesClock } from "../src/db/gates.ts";
 import type { SchedulerSettle } from "../src/index.ts";
 import type { GatedConnection, LockProbe, StatementHandle } from "../src/db/types.ts";
@@ -257,6 +257,26 @@ describe("DbGates lockSettleMs", () => {
         const first = await t.show(["a"]);
         expect(parked.at()).toBe(first);
       }),
+    TIMEOUT,
+  );
+
+  test(
+    "with the default options the wait edges are not read for a settle time",
+    async () => {
+      // Catches: the wait graph is noted although `lockSettleMs` is 0
+      const serialized = spyOn(JSON, "stringify");
+      try {
+        await inRounds({}, async (t) => {
+          t.submit(t.a);
+          t.submit(t.b);
+          await t.clock.to(t.clock.now());
+          await t.show(["a"], [["a", "x"]]);
+          expect(serialized.mock.calls.filter(([value]) => Array.isArray(value) && value[1] === "x")).toHaveLength(0);
+        });
+      } finally {
+        serialized.mockRestore();
+      }
+    },
     TIMEOUT,
   );
 

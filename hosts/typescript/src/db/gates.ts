@@ -866,7 +866,7 @@ export class DbGates implements HostScheduler {
         item.waitingSince = null;
       }
     }
-    this.noteWaitGraph(edges);
+    if (this.lockSettleMs > 0) this.noteWaitGraph(edges);
     this.lastEdges = edges;
     this.cycle = hasCycle(edges);
     if (!this.cycle) this.cycleSince = null;
