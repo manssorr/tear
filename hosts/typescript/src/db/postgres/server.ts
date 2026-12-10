@@ -46,7 +46,7 @@ type Child = Bun.Subprocess<"ignore", number, number>;
 interface RunningServer {
   readonly target: PostgresServerTarget;
   readonly child: Child;
-  readonly removeHostHandlers: () => void;
+  readonly unregisterHostRun: () => void;
 }
 
 type Lifecycle =
@@ -123,41 +123,43 @@ export class PostgresServer {
   }
 
   private async launch(): Promise<RunningServer> {
-    const configured = this.options.binary ?? process.env["TEAR_POSTGRES"];
-    if (!configured) throw new Error("PostgreSQL server: set TEAR_POSTGRES or binary to a postgres executable");
-    const binary = path.resolve(configured);
-    if (!isExecutable(binary)) {
-      throw new Error(
-        "PostgreSQL server: TEAR_POSTGRES or binary points at " + binary + ", which is not an executable file",
-      );
-    }
-    const initdb = path.join(path.dirname(binary), "initdb");
-    const env = childEnv();
-    const banner = (await runCommand([binary, "--version"], env)).trim();
-    const version = /^postgres \(PostgreSQL\) (\d+)/.exec(banner);
-    if (version === null || Number(version[1]) < 16) {
-      throw new Error("PostgreSQL server: tear requires PostgreSQL 16 or newer; " + binary + " reported " + banner);
-    }
-    if (!isExecutable(initdb)) {
-      throw new Error("PostgreSQL server: tear requires an executable initdb beside postgres at " + initdb);
-    }
-
-    const uid = typeof process.getuid === "function" ? process.getuid() : "user";
-    const defaultRoot = existsSync("/dev/shm") ? "/dev/shm" : os.tmpdir();
-    const root = path.resolve(this.options.root ?? defaultRoot, "tear-pg-" + uid);
-    ensurePrivateRoot(root);
-
+    let directory: string | undefined;
     let child: Child | undefined;
-    const directory = mkdtempSync(path.join(root, "run-"));
-    const datadir = path.join(directory, "data");
-    const socketPath = path.join(directory, ".s.PGSQL." + SOCKET_PORT);
-    const log = path.join(directory, "postgres.log");
-    const pidFile = path.join(datadir, "postmaster.pid");
-    const removeHostHandlers = watchHost(
+    const unregisterHostRun = watchHost(
       () => this.stop(),
-      () => stopOnExit(child, directory, pidFile),
+      () => {
+        if (directory !== undefined) stopOnExit(child, directory);
+      },
     );
     try {
+      const configured = this.options.binary ?? process.env["TEAR_POSTGRES"];
+      if (!configured) throw new Error("PostgreSQL server: set TEAR_POSTGRES or binary to a postgres executable");
+      const binary = path.resolve(configured);
+      if (!isExecutable(binary)) {
+        throw new Error(
+          "PostgreSQL server: TEAR_POSTGRES or binary points at " + binary + ", which is not an executable file",
+        );
+      }
+      const initdb = path.join(path.dirname(binary), "initdb");
+      const env = childEnv();
+      const banner = (await runCommand([binary, "--version"], env)).trim();
+      const version = /^postgres \(PostgreSQL\) (\d+)/.exec(banner);
+      if (version === null || Number(version[1]) < 16) {
+        throw new Error("PostgreSQL server: tear requires PostgreSQL 16 or newer; " + binary + " reported " + banner);
+      }
+      if (!isExecutable(initdb)) {
+        throw new Error("PostgreSQL server: tear requires an executable initdb beside postgres at " + initdb);
+      }
+
+      const uid = typeof process.getuid === "function" ? process.getuid() : "user";
+      const defaultRoot = existsSync("/dev/shm") ? "/dev/shm" : os.tmpdir();
+      const root = path.resolve(this.options.root ?? defaultRoot, "tear-pg-" + uid);
+      ensurePrivateRoot(root);
+      directory = mkdtempSync(path.join(root, "run-"));
+      const datadir = path.join(directory, "data");
+      const socketPath = path.join(directory, ".s.PGSQL." + SOCKET_PORT);
+      const log = path.join(directory, "postgres.log");
+      const pidFile = path.join(datadir, "postmaster.pid");
       if (Buffer.byteLength(socketPath) > SOCKET_PATH_LIMIT) {
         throw new Error(
           "PostgreSQL server: socket path exceeds " + SOCKET_PATH_LIMIT + " bytes; set root to a shorter directory: " + socketPath,
@@ -218,15 +220,15 @@ deadlock_timeout = '20ms'
       child.unref(); // The host can finish its script while its server is idle.
       return {
         child,
-        removeHostHandlers,
+        unregisterHostRun,
         target: { pid: child.pid, directory, socketDir: directory, socketPath, port: SOCKET_PORT, user: ADMIN_USER },
       };
     } catch (error) {
       try {
         if (child !== undefined) await stopChild(child);
-        rmSync(directory, { recursive: true, force: true });
+        if (directory !== undefined) rmSync(directory, { recursive: true, force: true });
       } finally {
-        removeHostHandlers();
+        unregisterHostRun();
       }
       throw error;
     }
@@ -342,45 +344,53 @@ async function shutdown(server: RunningServer): Promise<void> {
     await stopChild(server.child);
     rmSync(server.target.directory, { recursive: true, force: true });
   } finally {
-    server.removeHostHandlers();
+    server.unregisterHostRun();
   }
 }
 
-// Wait for every owned server before re-raising the signal. A host may own more than one.
-const hostStops = new Set<() => Promise<void>>();
+const HOST_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+
+const hostRuns = new Set<{ readonly stop: () => Promise<void>; readonly exit: () => void }>();
 let handlingHostSignal = false;
 
 function watchHost(stop: () => Promise<void>, exit: () => void): () => void {
-  if (hostStops.size === 0 && !handlingHostSignal) {
-    process.on("SIGINT", onHostSignal);
-    process.on("SIGTERM", onHostSignal);
+  if (hostRuns.size === 0 && !handlingHostSignal) {
+    process.on("exit", onHostExit);
+    for (const signal of HOST_SIGNALS) process.on(signal, onHostSignal);
   }
-  hostStops.add(stop);
-  process.on("exit", exit);
+  const run = { stop, exit };
+  hostRuns.add(run);
   return () => {
-    process.off("exit", exit);
-    hostStops.delete(stop);
-    if (hostStops.size === 0 && !handlingHostSignal) removeHostSignalHandlers();
+    hostRuns.delete(run);
+    if (hostRuns.size === 0 && !handlingHostSignal) removeHostHandlers();
   };
 }
 
-function onHostSignal(signal: NodeJS.Signals): void {
-  if (handlingHostSignal) return;
-  handlingHostSignal = true;
-  void Promise.allSettled(Array.from(hostStops, (stop) => stop())).then(() => {
-    removeHostSignalHandlers();
-    handlingHostSignal = false;
-    process.kill(process.pid, signal);
-  });
+function onHostExit(): void {
+  for (const run of hostRuns) run.exit();
 }
 
-function removeHostSignalHandlers(): void {
-  process.off("SIGINT", onHostSignal);
-  process.off("SIGTERM", onHostSignal);
+async function onHostSignal(signal: NodeJS.Signals): Promise<void> {
+  if (handlingHostSignal) return;
+  handlingHostSignal = true;
+  // New servers can register while another server is still starting or stopping.
+  while (hostRuns.size > 0) {
+    await Promise.allSettled(Array.from(hostRuns, (run) => run.stop()));
+  }
+  removeHostHandlers();
+  handlingHostSignal = false;
+  // If the host handles this signal, it has already received it.
+  if (process.listenerCount(signal) === 0) process.kill(process.pid, signal);
+}
+
+function removeHostHandlers(): void {
+  process.off("exit", onHostExit);
+  for (const signal of HOST_SIGNALS) process.off(signal, onHostSignal);
 }
 
 // The exit event cannot wait on a promise. Immediate shutdown lets PostgreSQL release its IPC.
-function stopOnExit(child: Child | undefined, directory: string, pidFile: string): void {
+function stopOnExit(child: Child | undefined, directory: string): void {
+  const pidFile = path.join(directory, "data", "postmaster.pid");
   try {
     if (child !== undefined && isRunning(child)) {
       child.kill("SIGQUIT");
