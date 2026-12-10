@@ -278,21 +278,46 @@ describePostgres("owned PostgreSQL server (requires TEAR_POSTGRES)", () => {
     await expect(makeServer({ binary }).start()).rejects.toThrow(/requires an executable initdb beside postgres/);
   });
 
-  // Catches: a hung postgres --version or initdb can keep start and stop pending
-  test("bounds hung setup commands and lets stop complete", async () => {
-    const slowVersion = fakeBinary("slow-version", "exec /bin/sleep 34");
+  // Catches: a setup child inherits the pipes and keeps start and stop pending past the deadline
+  test("bounds hung setup commands even when a child holds the pipes", async () => {
+    const marker = path.join(root, "sleep-pid");
+    const slowVersion = fakeBinary("slow-version", "exec /bin/sleep 41");
     const slowInit = fakeBinary("postgres", "echo 'postgres (PostgreSQL) 16.16'");
-    fakeBinary("initdb", "exec /bin/sleep 34");
-    const messages = await Promise.all([slowVersion, slowInit].map(async (binary) => {
+    fakeBinary("initdb", [
+      "/bin/sleep 41 &",
+      'printf "%s\n" "$!" > ' + shellArg(marker + ".tmp"),
+      "/bin/mv " + shellArg(marker + ".tmp") + " " + shellArg(marker),
+      "wait",
+    ].join("\n"));
+    const setupResults = Promise.all([slowVersion, slowInit].map(async (binary) => {
       const server = makeServer({ binary });
       const starting = server.start().catch((error: Error) => error.message);
       await server.stop();
       return starting;
     }));
-    expect(messages).toEqual([
-      expect.stringMatching(/slow-version exited with SIGKILL/),
-      expect.stringMatching(/initdb exited with SIGKILL/),
-    ]);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const messages = await Promise.race([
+        setupResults,
+        new Promise<string>((resolve) => {
+          timer = setTimeout(() => resolve("setup still pending at 35 s"), 35_000);
+        }),
+      ]);
+      expect(messages).toEqual([
+        expect.stringMatching(/slow-version.*SIGKILL/),
+        expect.stringMatching(/initdb.*SIGKILL/),
+      ]);
+      const pid = Number(readFileSync(marker, "utf8"));
+      await waitUntil(() => !alive(pid), "Fixture sleep process survived the setup timeout");
+    } finally {
+      clearTimeout(timer);
+      if (existsSync(marker)) {
+        const pid = Number(readFileSync(marker, "utf8"));
+        if (alive(pid)) process.kill(pid, "SIGKILL");
+        await waitUntil(() => !alive(pid), "Fixture sleep process is still alive");
+      }
+      await setupResults;
+    }
   }, 45_000);
 
   // Catches: two owned servers try to bind the same socket

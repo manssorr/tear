@@ -240,19 +240,40 @@ async function runCommand(cmd: string[], env: Record<string, string>): Promise<s
     stdin: "ignore",
     stdout: "pipe",
     stderr: "pipe",
-    timeout: START_TIMEOUT_MS,
-    killSignal: "SIGKILL",
+    detached: true,
   });
-  const [code, stdout, stderr] = await Promise.all([
+  const name = path.basename(cmd[0]!);
+  const output = Promise.all([
     child.exited,
     new Response(child.stdout).text(),
     new Response(child.stderr).text(),
   ]);
-  if (code !== 0) {
-    const status = child.signalCode ?? code;
-    throw new Error("PostgreSQL server: " + path.basename(cmd[0]!) + " exited with " + status + "\n" + (stdout + stderr).trim());
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        try {
+          // A setup subprocess can keep the pipes open after its parent dies.
+          process.kill(-child.pid, "SIGKILL");
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ESRCH") {
+            reject(error);
+            return;
+          }
+        }
+        reject(new Error("PostgreSQL server: " + name + " timed out after " + START_TIMEOUT_MS + " ms (SIGKILL)"));
+      }, START_TIMEOUT_MS);
+    });
+    const [code, stdout, stderr] = await Promise.race([output, deadline]);
+    if (code !== 0) {
+      const status = child.signalCode ?? code;
+      throw new Error("PostgreSQL server: " + name + " exited with " + status + "\n" + (stdout + stderr).trim());
+    }
+    return stdout;
+  } finally {
+    clearTimeout(timer);
+    await child.exited;
   }
-  return stdout;
 }
 
 function isExecutable(file: string): boolean {
