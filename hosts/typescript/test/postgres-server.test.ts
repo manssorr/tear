@@ -83,6 +83,147 @@ describePostgres("owned PostgreSQL server (requires TEAR_POSTGRES)", () => {
     expect(existsSync(directory)).toBe(false);
   });
 
+  async function waitUntil(check: () => boolean, message: string): Promise<void> {
+    const deadline = performance.now() + 5_000;
+    while (!check()) {
+      if (performance.now() >= deadline) throw new Error(message);
+      await Bun.sleep(10);
+    }
+  }
+
+  async function withHost(
+    afterStart: string,
+    check: (host: Bun.Subprocess<"ignore", "ignore", "pipe">, file: string, stderr: Promise<string>) => Promise<void>,
+    options: { readonly binary?: string; readonly env?: Record<string, string> } = {},
+  ): Promise<void> {
+    const file = path.join(root, "target.json");
+    const args = JSON.stringify({ root, binary: options.binary ?? POSTGRES });
+    const host = Bun.spawn({
+      cmd: [process.execPath, "-e", [
+        "import { writeFileSync } from 'node:fs';",
+        "import { PostgresServer } from " + JSON.stringify(new URL("../src/db/postgres/server.ts", import.meta.url).href) + ";",
+        "const server = new PostgresServer(" + args + ");",
+        "const target = await server.start();",
+        "writeFileSync(" + JSON.stringify(file) + ", JSON.stringify(target));",
+        afterStart,
+      ].join("\n")],
+      env: options.env,
+      stdin: "ignore",
+      stdout: "ignore",
+      stderr: "pipe",
+      timeout: 8_000,
+      killSignal: "SIGKILL",
+    });
+    const stderr = new Response(host.stderr).text();
+    try {
+      await check(host, file, stderr);
+    } finally {
+      if (host.exitCode === null && host.signalCode === null) host.kill("SIGTERM");
+      await host.exited;
+      const target = readTarget(file);
+      if (target !== undefined) {
+        try {
+          // Keep the planted host-exit failures from leaving a real postmaster behind.
+          const pidFile = path.join(target.directory, "data", "postmaster.pid");
+          if (existsSync(pidFile) && readFileSync(pidFile, "utf8").split("\n")[0] === String(target.pid)) {
+            process.kill(target.pid, "SIGQUIT");
+          }
+          await waitUntil(() => !alive(target.pid), "Fixture postmaster is still alive");
+        } finally {
+          rmSync(target.directory, { recursive: true, force: true });
+        }
+      }
+    }
+  }
+
+  function readTarget(file: string): PostgresServerTarget | undefined {
+    if (existsSync(file)) return JSON.parse(readFileSync(file, "utf8")) as PostgresServerTarget;
+  }
+
+  // Catches: process.exit leaves the owned postmaster and its run directory behind
+  test("cleans up the postmaster when the host calls process.exit", async () => {
+    await withHost("process.exit(0);", async (host, file, stderr) => {
+      const code = await host.exited;
+      expect({ code, stderr: await stderr }).toEqual({ code: 0, stderr: "" });
+      const target = readTarget(file)!;
+      expect(alive(target.pid)).toBe(false);
+      expect(existsSync(target.directory)).toBe(false);
+    });
+  }, 15_000);
+
+  // Catches: SIGTERM exits the host before the owned postmaster is stopped
+  test("stops the postmaster before the host re-raises SIGTERM", async () => {
+    await withHost("setInterval(() => {}, 1_000);", async (host, file) => {
+      await waitUntil(() => existsSync(file), "Fixture host did not start PostgreSQL");
+      host.kill("SIGTERM");
+      await host.exited;
+      expect(host.signalCode).toBe("SIGTERM");
+      const target = readTarget(file)!;
+      expect(alive(target.pid)).toBe(false);
+      expect(existsSync(target.directory)).toBe(false);
+    });
+  }, 15_000);
+
+  // Catches: the host registers signal cleanup only after initdb finishes
+  test("finishes cleanup when SIGTERM arrives during initdb", async () => {
+    const marker = path.join(root, "initdb-start");
+    const release = path.join(root, "initdb-release");
+    const binary = fakeBinary("postgres", "exec " + shellArg(POSTGRES!) + ' "$@"');
+    fakeBinary("initdb", [
+      'printf "%s\n%s\n" "$$" "$2" > ' + shellArg(marker + ".tmp"),
+      "/bin/mv " + shellArg(marker + ".tmp") + " " + shellArg(marker),
+      "while [ ! -f " + shellArg(release) + " ]; do /bin/sleep 0.02; done",
+      "exec " + shellArg(path.join(path.dirname(POSTGRES!), "initdb")) + ' "$@"',
+    ].join("\n"));
+
+    let initPid: number | undefined;
+    let datadir: string | undefined;
+    try {
+      await withHost("setInterval(() => {}, 1_000);", async (host) => {
+        try {
+          await waitUntil(() => existsSync(marker), "Fixture initdb did not start");
+          const [pid, directory] = readFileSync(marker, "utf8").trimEnd().split("\n");
+          initPid = Number(pid);
+          datadir = directory;
+          expect(alive(initPid)).toBe(true);
+          host.kill("SIGTERM");
+        } finally {
+          writeFileSync(release, "");
+        }
+        await host.exited;
+        expect(host.signalCode).toBe("SIGTERM");
+        expect(alive(initPid!)).toBe(false);
+        expect(existsSync(path.dirname(datadir!))).toBe(false);
+      }, { binary });
+    } finally {
+      if (initPid !== undefined) await waitUntil(() => !alive(initPid!), "Fixture initdb is still alive");
+      if (datadir !== undefined) rmSync(path.dirname(datadir), { recursive: true, force: true });
+    }
+  }, 15_000);
+
+  // Catches: the postmaster keeps a host alive after its script is complete
+  test("exits when the host script ends without an explicit stop", async () => {
+    await withHost("", async (host, file, stderr) => {
+      await waitUntil(() => existsSync(file), "Fixture host did not start PostgreSQL");
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const code = await Promise.race([
+          host.exited,
+          new Promise<string>((resolve) => {
+            timer = setTimeout(() => resolve("host did not exit"), 1_500);
+          }),
+        ]);
+        expect(code).toBe(0);
+      } finally {
+        clearTimeout(timer);
+      }
+      expect(await stderr).toBe("");
+      const target = readTarget(file)!;
+      expect(alive(target.pid)).toBe(false);
+      expect(existsSync(target.directory)).toBe(false);
+    });
+  }, 15_000);
+
   // Catches: a missing binary falls through to a spawn error without naming TEAR_POSTGRES
   test("names TEAR_POSTGRES when the configured binary is missing", async () => {
     const binary = path.join(root, "missing", "postgres");

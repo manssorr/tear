@@ -46,6 +46,7 @@ type Child = Bun.Subprocess<"ignore", number, number>;
 interface RunningServer {
   readonly target: PostgresServerTarget;
   readonly child: Child;
+  readonly removeHostHandlers: () => void;
 }
 
 type Lifecycle =
@@ -142,11 +143,16 @@ export class PostgresServer {
     const root = path.resolve(this.options.root ?? defaultRoot, "tear-pg-" + uid);
     ensurePrivateRoot(root);
 
+    let child: Child | undefined;
     const directory = mkdtempSync(path.join(root, "run-"));
     const datadir = path.join(directory, "data");
     const socketPath = path.join(directory, ".s.PGSQL." + SOCKET_PORT);
     const log = path.join(directory, "postgres.log");
-    let child: Child | undefined;
+    const pidFile = path.join(datadir, "postmaster.pid");
+    const removeHostHandlers = watchHost(
+      () => this.stop(),
+      () => stopOnExit(child, directory, pidFile),
+    );
     try {
       if (Buffer.byteLength(socketPath) > SOCKET_PATH_LIMIT) {
         throw new Error(
@@ -204,14 +210,20 @@ deadlock_timeout = '20ms'
       } finally {
         closeSync(fd);
       }
-      await waitReady(child, socketPath, path.join(datadir, "postmaster.pid"), log);
+      await waitReady(child, socketPath, pidFile, log);
+      child.unref(); // The host can finish its script while its server is idle.
       return {
         child,
+        removeHostHandlers,
         target: { pid: child.pid, directory, socketDir: directory, socketPath, port: SOCKET_PORT, user: ADMIN_USER },
       };
     } catch (error) {
-      if (child !== undefined) await stopChild(child);
-      rmSync(directory, { recursive: true, force: true });
+      try {
+        if (child !== undefined) await stopChild(child);
+        rmSync(directory, { recursive: true, force: true });
+      } finally {
+        removeHostHandlers();
+      }
       throw error;
     }
   }
@@ -291,11 +303,64 @@ async function waitReady(child: Child, socketPath: string, pidFile: string, log:
 }
 
 async function shutdown(server: RunningServer): Promise<void> {
-  await stopChild(server.child);
-  rmSync(server.target.directory, { recursive: true, force: true });
+  try {
+    await stopChild(server.child);
+    rmSync(server.target.directory, { recursive: true, force: true });
+  } finally {
+    server.removeHostHandlers();
+  }
+}
+
+// Wait for every owned server before re-raising the signal. A host may own more than one.
+const hostStops = new Set<() => Promise<void>>();
+let handlingHostSignal = false;
+
+function watchHost(stop: () => Promise<void>, exit: () => void): () => void {
+  if (hostStops.size === 0 && !handlingHostSignal) {
+    process.on("SIGINT", onHostSignal);
+    process.on("SIGTERM", onHostSignal);
+  }
+  hostStops.add(stop);
+  process.on("exit", exit);
+  return () => {
+    process.off("exit", exit);
+    hostStops.delete(stop);
+    if (hostStops.size === 0 && !handlingHostSignal) removeHostSignalHandlers();
+  };
+}
+
+function onHostSignal(signal: NodeJS.Signals): void {
+  if (handlingHostSignal) return;
+  handlingHostSignal = true;
+  void Promise.allSettled(Array.from(hostStops, (stop) => stop())).then(() => {
+    removeHostSignalHandlers();
+    handlingHostSignal = false;
+    process.kill(process.pid, signal);
+  });
+}
+
+function removeHostSignalHandlers(): void {
+  process.off("SIGINT", onHostSignal);
+  process.off("SIGTERM", onHostSignal);
+}
+
+// The exit event cannot wait on a promise. Immediate shutdown lets PostgreSQL release its IPC.
+function stopOnExit(child: Child | undefined, directory: string, pidFile: string): void {
+  try {
+    if (child !== undefined && isRunning(child)) {
+      child.kill("SIGQUIT");
+      const deadline = performance.now() + STOP_TIMEOUT_MS;
+      while (existsSync(pidFile) && performance.now() < deadline) Bun.sleepSync(10);
+      if (existsSync(pidFile)) return;
+    }
+    rmSync(directory, { recursive: true, force: true, maxRetries: 3 });
+  } catch {
+    // The host is exiting. Leave a directory that may still be in use.
+  }
 }
 
 async function stopChild(child: Child): Promise<void> {
+  child.ref();
   for (const signal of ["SIGINT", "SIGQUIT"] as const) {
     if (!isRunning(child)) break;
     child.kill(signal);
