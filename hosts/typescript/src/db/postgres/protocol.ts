@@ -220,8 +220,14 @@ export function buildParameterStatus(name: string, value: string): Buffer {
   return buildMessage("S", [cstring(name), cstring(value)]);
 }
 
+/**
+ * The version field is the full protocol version the server offers, `(3 << 16) | minor`, not the
+ * bare minor number: PostgreSQL 16.16 sends 00030000, and libpq rejects 00000000 as a downgrade to
+ * a pre-3.0 protocol.
+ */
 export function buildNegotiateProtocolVersion(minor: number, unrecognizedOptions: readonly string[]): Buffer {
-  return buildMessage("v", [int32(minor), int32(unrecognizedOptions.length), ...unrecognizedOptions.map(cstring)]);
+  const version = (3 << 16) | minor;
+  return buildMessage("v", [int32(version), int32(unrecognizedOptions.length), ...unrecognizedOptions.map(cstring)]);
 }
 
 export function readBackendKeyData(body: Buffer): BackendKey {

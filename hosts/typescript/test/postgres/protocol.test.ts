@@ -152,7 +152,8 @@ test("backend startup and status messages use their PostgreSQL wire fields", () 
   bodyOf(pg.buildAuthenticationCleartextPassword(), "52 00000008 00000003");
   bodyOf(pg.buildParameterStatus("client_encoding", "UTF8"),
     "53 00000019 636c69656e745f656e636f64696e6700 5554463800");
-  bodyOf(pg.buildNegotiateProtocolVersion(0, ["_pq_.x"]), "76 00000013 00000000 00000001 5f70715f2e7800");
+  // Catches: writing the bare minor number. PostgreSQL 16.16 sends 00030000 here (probed).
+  bodyOf(pg.buildNegotiateProtocolVersion(0, ["_pq_.x"]), "76 00000013 00030000 00000001 5f70715f2e7800");
 
   const key = { processId: 1_073_741_825, secret: -1_985_229_329 };
   expect(pg.readBackendKeyData(bodyOf(pg.buildBackendKeyData(key), "4b 0000000c 40000001 89abcdef"))).toEqual(key);
