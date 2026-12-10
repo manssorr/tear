@@ -17,7 +17,7 @@
  * are re-asserted after any statement that lowers them.
  */
 import net from "node:net";
-import { tokenizeSql, type DbGates, type SqlToken } from "../gates.ts";
+import type { DbGates } from "../gates.ts";
 import type { GatedConnection, StatementHandle } from "../types.ts";
 import {
   COM,
@@ -45,6 +45,7 @@ import {
   upstreamCapabilities,
   verifyClientAuth,
 } from "./handshake.ts";
+import { tokenizeSql, type SqlToken } from "./sql.ts";
 import { ResponseTracker, classifyCommand, type Command, type ResponseSummary } from "./response.ts";
 import type { ScopedLockProbe } from "./probe.ts";
 

@@ -10,6 +10,20 @@
  * connections are waiting, so tear chooses another connection instead of hanging.
  */
 
+/**
+ * The SQL text rules for the database that the gates control. Each method must be a pure function
+ * that never throws: the gates call them while they settle a statement, and a throw there would
+ * leave the statement unsettled.
+ */
+export interface SqlDialect {
+  /** Returns the short SQL summary in a statement's label. */
+  summarizeSql(sql: string): string;
+  /** Returns true if the SQL is eligible for a lock-wait timeout. */
+  canWaitOnLock(sql: string): boolean;
+  /** Returns true if successful completion can release transaction locks and invalidate prior waits. */
+  endsTransaction(sql: string): boolean;
+}
+
 /** Which connections the server has waiting on a lock right now. */
 export interface LockSnapshot {
   /** Server connection ids (as strings) waiting on a row, table or metadata lock. */
