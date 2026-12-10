@@ -385,3 +385,16 @@ test("a SELECT modifier is not read as a function name", () => {
     ["SELECT DISTINCT count(*)", "SELECT count"],
   ]);
 });
+
+test("the tokenizer decodes many UESCAPE names in linear time", () => {
+  // Catches: each UESCAPE clause shifts all the tokens after it
+  const count = 100_000;
+  const sql = "SELECT " + `U&"d!0061t" UESCAPE '!', `.repeat(count) + "1";
+  const started = performance.now();
+  const tokens = tokenizeSql(sql);
+  // One pass takes a small part of this bound. A shift for each clause takes several times the bound.
+  expect(performance.now() - started).toBeLessThan(1000);
+  // The first word, a name and a comma for each clause, and the last number.
+  expect(tokens.length).toBe(2 * count + 2);
+  expect(tokens.at(-3)).toEqual({ kind: "quoted", text: "dat" });
+});

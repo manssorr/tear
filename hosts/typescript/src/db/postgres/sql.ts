@@ -138,13 +138,29 @@ export function tokenizeSql(sql: string): SqlToken[] {
     if (!" \t\n\r\f\v".includes(char)) tokens.push({ kind: "punct", text: char });
     i++;
   }
-  // `UESCAPE 'c'` follows its name, so the names are decoded last, from the end of the text.
-  for (const at of unicodeNames.reverse()) {
+  return decodeNames(tokens, unicodeNames);
+}
+
+/**
+ * Decodes the `U&"..."` names at the positions in `names`. `UESCAPE 'c'` follows its name, so this
+ * runs after the scan. It writes each token one time, to stay linear in the text.
+ */
+function decodeNames(tokens: SqlToken[], names: readonly number[]): SqlToken[] {
+  if (names.length === 0) return tokens;
+  const decoded: SqlToken[] = [];
+  let pending = 0;
+  for (let at = 0; at < tokens.length; at++) {
+    if (at !== names[pending]) {
+      decoded.push(tokens[at]!);
+      continue;
+    }
+    pending++;
     const given = upper(tokens[at + 1]) === "UESCAPE" && tokens[at + 2]?.kind === "string";
     const text = decodeUnicode(tokens[at]!.text, given ? tokens[at + 2]!.text : "\\");
-    tokens.splice(at, given ? 3 : 1, text === undefined ? INVALID : { kind: "quoted", text });
+    decoded.push(text === undefined ? INVALID : { kind: "quoted", text });
+    if (given) at += 2;
   }
-  return tokens;
+  return decoded;
 }
 
 /** True when the statement at `start` creates a function or a procedure. */
