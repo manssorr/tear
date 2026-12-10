@@ -230,10 +230,44 @@ describePostgres("owned PostgreSQL server (requires TEAR_POSTGRES)", () => {
     await expect(makeServer({ binary }).start()).rejects.toThrow(/TEAR_POSTGRES.*not an executable file/);
   });
 
+  // Catches: start returns the previous target after its postmaster dies
+  test("reports postgres.log if the postmaster dies before a second start call", async () => {
+    // Use a stand-in for this one case. SIGKILL of real PostgreSQL can leave macOS shared memory.
+    const postmaster = path.join(root, "postmaster.ts");
+    writeFileSync(postmaster, [
+      "import { writeFileSync } from 'node:fs';",
+      "import path from 'node:path';",
+      "const data = Bun.argv[2];",
+      "const socket = path.join(path.dirname(data), '.s.PGSQL.5432');",
+      "Bun.listen({ unix: socket, socket: { data() {} } });",
+      "writeFileSync(path.join(data, 'postmaster.pid'), [process.pid, '', '', '', '', '', '', 'ready'].join('\\n'));",
+    ].join("\n"));
+    const binary = fakeBinary("postgres", [
+      'if [ "$1" = "--version" ]; then echo "postgres (PostgreSQL) 16.16"; exit; fi',
+      "exec " + shellArg(process.execPath) + " " + shellArg(postmaster) + ' "$2"',
+    ].join("\n"));
+    fakeBinary("initdb", 'mkdir -m 700 "$2"');
+    const server = makeServer({ binary });
+    const { pid } = await start(server);
+    process.kill(pid, "SIGKILL");
+    await waitUntil(() => !alive(pid), "Fixture postmaster did not exit");
+    await expect(server.start()).rejects.toThrow(/postgres.log/);
+  });
+
   // Catches: postgres 15 bypasses the version check
   test("reports the minimum version for PostgreSQL 15.4", async () => {
     const binary = fakeBinary("postgres", "echo 'postgres (PostgreSQL) 15.4'");
     await expect(makeServer({ binary }).start()).rejects.toThrow(/requires PostgreSQL 16 or newer.*15\.4/);
+  });
+
+  // Catches: a prerelease suffix hides a supported PostgreSQL major version
+  test.each(["17beta1", "18devel"])("accepts prerelease banner %s", async (version) => {
+    const binary = fakeBinary("postgres", [
+      'if [ "$1" = "--version" ]; then echo ' + shellArg("postgres (PostgreSQL) " + version) + '; exit; fi',
+      "exec " + shellArg(POSTGRES!) + ' "$@"',
+    ].join("\n"));
+    fakeBinary("initdb", "exec " + shellArg(path.join(path.dirname(POSTGRES!), "initdb")) + ' "$@"');
+    expect(alive((await start(makeServer({ binary }))).pid)).toBe(true);
   });
 
   // Catches: a missing sibling initdb falls through to a low-level spawn error
@@ -241,6 +275,23 @@ describePostgres("owned PostgreSQL server (requires TEAR_POSTGRES)", () => {
     const binary = fakeBinary("postgres", "echo 'postgres (PostgreSQL) 16.16'");
     await expect(makeServer({ binary }).start()).rejects.toThrow(/requires an executable initdb beside postgres/);
   });
+
+  // Catches: a hung postgres --version or initdb can keep start and stop pending
+  test("bounds hung setup commands and lets stop complete", async () => {
+    const slowVersion = fakeBinary("slow-version", "exec /bin/sleep 34");
+    const slowInit = fakeBinary("postgres", "echo 'postgres (PostgreSQL) 16.16'");
+    fakeBinary("initdb", "exec /bin/sleep 34");
+    const messages = await Promise.all([slowVersion, slowInit].map(async (binary) => {
+      const server = makeServer({ binary });
+      const starting = server.start().catch((error: Error) => error.message);
+      await server.stop();
+      return starting;
+    }));
+    expect(messages).toEqual([
+      expect.stringMatching(/slow-version exited with SIGKILL/),
+      expect.stringMatching(/initdb exited with SIGKILL/),
+    ]);
+  }, 45_000);
 
   // Catches: two owned servers try to bind the same socket
   test("two servers have separate sockets and both stop cleanly", async () => {
@@ -280,6 +331,17 @@ describePostgres("owned PostgreSQL server (requires TEAR_POSTGRES)", () => {
       await Promise.allSettled([firstStart, secondStart, firstStop]);
     }
   });
+
+  // Catches: postgres inherits an unspecified locale and fails to start on macOS
+  test("starts PostgreSQL from a host with an empty environment", async () => {
+    await withHost("await server.stop();", async (host, file, stderr) => {
+      const code = await host.exited;
+      expect({ code, stderr: await stderr }).toEqual({ code: 0, stderr: "" });
+      const target = readTarget(file)!;
+      expect(alive(target.pid)).toBe(false);
+      expect(existsSync(target.directory)).toBe(false);
+    }, { env: {} });
+  }, 15_000);
 
   // Catches: PGHOST, PGPORT or TEAR_* leak into the owned server's child environment
   test("scrubs the child environment for every PostgreSQL command", async () => {

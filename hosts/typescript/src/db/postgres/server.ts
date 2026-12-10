@@ -69,6 +69,10 @@ export class PostgresServer {
     const state = this.lifecycle;
     switch (state.phase) {
       case "running":
+        if (!isRunning(state.server.child)) {
+          const log = path.join(state.server.target.directory, "postgres.log");
+          throw new Error("PostgreSQL server: postgres exited; see " + log);
+        }
         return state.server.target;
       case "starting":
         return (await state.done).target;
@@ -130,7 +134,7 @@ export class PostgresServer {
     const initdb = path.join(path.dirname(binary), "initdb");
     const env = childEnv();
     const banner = (await runCommand([binary, "--version"], env)).trim();
-    const version = /^postgres \(PostgreSQL\) (\d+)\b/.exec(banner);
+    const version = /^postgres \(PostgreSQL\) (\d+)/.exec(banner);
     if (version === null || Number(version[1]) < 16) {
       throw new Error("PostgreSQL server: tear requires PostgreSQL 16 or newer; " + binary + " reported " + banner);
     }
@@ -230,14 +234,23 @@ deadlock_timeout = '20ms'
 }
 
 async function runCommand(cmd: string[], env: Record<string, string>): Promise<string> {
-  const child = Bun.spawn({ cmd, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+  const child = Bun.spawn({
+    cmd,
+    env,
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+    timeout: START_TIMEOUT_MS,
+    killSignal: "SIGKILL",
+  });
   const [code, stdout, stderr] = await Promise.all([
     child.exited,
     new Response(child.stdout).text(),
     new Response(child.stderr).text(),
   ]);
   if (code !== 0) {
-    throw new Error("PostgreSQL server: " + path.basename(cmd[0]!) + " exited with " + code + "\n" + (stdout + stderr).trim());
+    const status = child.signalCode ?? code;
+    throw new Error("PostgreSQL server: " + path.basename(cmd[0]!) + " exited with " + status + "\n" + (stdout + stderr).trim());
   }
   return stdout;
 }
@@ -259,6 +272,7 @@ function childEnv(): Record<string, string> {
     if (/^(LD_|DYLD_|TEAR_|PG)/.test(key) && key !== "LD_LIBRARY_PATH") continue;
     env[key] = value;
   }
+  env["LC_ALL"] = "C";
   return env;
 }
 
