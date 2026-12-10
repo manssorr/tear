@@ -352,3 +352,36 @@ test("a statement whose parse is not certain can wait", () => {
     ["WITH a AS (".repeat(deep) + "SELECT 1" + ") SELECT 1".repeat(deep), false],
   ]);
 });
+
+test("a label keeps each lock clause with its wait policy", () => {
+  // Catches: only the first lock clause of a statement is in its label
+  expectTable(summarizeSql, [
+    ["SELECT * FROM a, b FOR UPDATE OF a SKIP LOCKED FOR SHARE OF b NOWAIT", "SELECT a FOR UPDATE SKIP LOCKED FOR SHARE NOWAIT"],
+    ["(SELECT * FROM a FOR KEY SHARE) FOR UPDATE NOWAIT", "SELECT a FOR KEY SHARE FOR UPDATE NOWAIT"],
+  ]);
+});
+
+test("a table definition is labelled with its relation", () => {
+  // Catches: CREATE TABLE and DROP TABLE are labelled with the verb only
+  expectTable(summarizeSql, [
+    ["CREATE TABLE accounts (id int)", "CREATE accounts"],
+    [`CREATE TEMP TABLE IF NOT EXISTS "public"."accounts" (id int)`, "CREATE accounts"],
+    ["CREATE UNLOGGED TABLE audit.entry AS SELECT 1", "CREATE audit.entry"],
+    ["DROP TABLE IF EXISTS accounts, jobs", "DROP accounts"],
+    ["CREATE INDEX i ON accounts (id)", "CREATE"],
+    ["DROP VIEW v", "DROP"],
+    // These words are table names after other verbs.
+    ["UPDATE temp SET a = 1", "UPDATE temp"],
+    ["TRUNCATE local", "TRUNCATE local"],
+  ]);
+});
+
+test("a SELECT modifier is not read as a function name", () => {
+  // Catches: DISTINCT before a parenthesis is the first call
+  expectTable(summarizeSql, [
+    ["SELECT DISTINCT (1)", "SELECT"],
+    ["SELECT ALL (1)", "SELECT"],
+    ["SELECT DISTINCT ON (lower(a)) upper(b)", "SELECT upper"],
+    ["SELECT DISTINCT count(*)", "SELECT count"],
+  ]);
+});

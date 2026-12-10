@@ -251,7 +251,7 @@ function lockClauseAt(tokens: readonly SqlToken[], at: number): string | undefin
 }
 
 /** The words that can stand between a verb and its relation. */
-const BEFORE_RELATION = new Set(["INTO", "FROM", "TABLE", "IF", "EXISTS", "ONLY"]);
+const BEFORE_RELATION = new Set(["INTO", "FROM", "TABLE", "IF", "NOT", "EXISTS", "ONLY"]);
 const RELATION_VERBS = new Set(["INSERT", "UPDATE", "DELETE", "MERGE", "LOCK", "TRUNCATE", "ALTER"]);
 
 /** The relation named at `start`, after the words and the `ONLY (` that can precede it. */
@@ -261,9 +261,27 @@ function relationAt(tokens: readonly SqlToken[], start: number): string | undefi
   return qualifiedName(tokens, i)?.name;
 }
 
+/** The words that can stand between `CREATE` or `DROP` and `TABLE`. */
+const TABLE_KINDS = new Set(["TEMP", "TEMPORARY", "UNLOGGED", "GLOBAL", "LOCAL", "FOREIGN"]);
+
+/** Where the `TABLE` of `CREATE ... TABLE` or `DROP ... TABLE` stands, or undefined for other statements. */
+function tableDdlAt(tokens: readonly SqlToken[]): number | undefined {
+  if (upper(tokens[0]) !== "CREATE" && upper(tokens[0]) !== "DROP") return undefined;
+  let at = 1;
+  while (TABLE_KINDS.has(upper(tokens[at]))) at++;
+  return upper(tokens[at]) === "TABLE" ? at : undefined;
+}
+
 /** The name of the first function that the statement calls after its verb. */
 function firstCall(tokens: readonly SqlToken[]): string | undefined {
-  for (let i = 1; i < tokens.length - 1; i++) {
+  // `DISTINCT (a)`, `DISTINCT ON (a)` and `ALL (a)` are not calls.
+  let from = 1;
+  if (upper(tokens[from]) === "ALL") from++;
+  else if (upper(tokens[from]) === "DISTINCT") {
+    from++;
+    if (upper(tokens[from]) === "ON" && isPunct(tokens[from + 1], "(")) from = matchParens(tokens)[from + 1]! + 1;
+  }
+  for (let i = from; i < tokens.length - 1; i++) {
     if (isName(tokens[i]) && isPunct(tokens[i + 1], "(")) return tokens[i]!.text;
   }
   return undefined;
@@ -272,17 +290,18 @@ function firstCall(tokens: readonly SqlToken[]): string | undefined {
 function summarizeSelect(tokens: readonly SqlToken[]): string {
   let hasFrom = false;
   let relation: string | undefined;
-  let lock: string | undefined;
+  const locks: string[] = [];
   for (const [i, token] of topLevel(tokens)) {
     if (upper(token) === "FROM" && upper(tokens[i - 1]) !== "DISTINCT") {
       hasFrom = true;
       // A subquery gives no name here: `FROM (SELECT ...)`.
       if (!isPunct(tokens[i + 1], "(")) relation ??= relationAt(tokens, i + 1);
     }
-    lock ??= lockClauseAt(tokens, i);
+    const lock = lockClauseAt(tokens, i);
+    if (lock !== undefined) locks.push(lock);
   }
   const subject = hasFrom ? relation : firstCall(tokens);
-  return ["SELECT", subject, lock].filter((part) => part !== undefined).join(" ");
+  return ["SELECT", subject].filter((part) => part !== undefined).concat(locks).join(" ");
 }
 
 /**
@@ -342,8 +361,9 @@ function summarizeVerb(tokens: readonly SqlToken[]): string {
   const keyword = upper(tokens[0]);
   if (keyword === "") return "STATEMENT";
   if (keyword === "SELECT") return summarizeSelect(tokens);
-  if (RELATION_VERBS.has(keyword)) {
-    const relation = relationAt(tokens, 1);
+  const from = RELATION_VERBS.has(keyword) ? 1 : tableDdlAt(tokens);
+  if (from !== undefined) {
+    const relation = relationAt(tokens, from);
     return relation === undefined ? keyword : `${keyword} ${relation}`;
   }
   if (keyword === "START") return "BEGIN";
