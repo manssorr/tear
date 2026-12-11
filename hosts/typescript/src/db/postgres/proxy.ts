@@ -2,8 +2,8 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import net from "node:net";
 import { raw } from "../../system/raw.ts";
 import type { DbGates } from "../gates.ts";
-import type { GatedConnection, StatementHandle, Submission } from "../types.ts";
-import { ExtendedBatches, type BatchChange, type ExtendedUnit } from "./extended.ts";
+import type { GatedConnection, StatementHandle } from "../types.ts";
+import { ExtendedBatches, type BatchChange, type UnitSubmission, type ExtendedUnit } from "./extended.ts";
 import type { ScopedLockProbe } from "./probe.ts";
 import {
   MessageFramer,
@@ -29,24 +29,13 @@ import {
   type StartupParameter,
   type TransactionStatus,
 } from "./protocol.ts";
-import { splitStatements } from "./sql.ts";
+import { isTimeoutTrigger, splitStatements, watchedTimeout, WATCHED_TIMEOUTS } from "./sql.ts";
 
 const SYNTHETIC_PID_BASE = 2 ** 30;
 const REFUSE_ENCRYPTION = Buffer.from("N");
 const MAX_PASSWORD_MESSAGE = 10_000;
 // Ring 3: this bounds a client or a server that never finishes the startup, outside the schedule.
 const STARTUP_DEADLINE_MS = 30_000;
-const WATCHED_TIMEOUTS = new Set([
-  "lock_timeout",
-  "statement_timeout",
-  "idle_in_transaction_session_timeout",
-  "idle_session_timeout",
-  "transaction_timeout",
-]);
-
-function watchedTimeout(name: string): boolean {
-  return WATCHED_TIMEOUTS.has(name.toLowerCase().replaceAll("-", "_"));
-}
 
 /** One plain `SET` for each watched timeout the server knows: a `SELECT` would take a snapshot. */
 function timeoutAssert(serverMajor: number): string {
@@ -131,13 +120,14 @@ interface QueuedUnit {
   readonly message: Buffer;
   readonly steps?: ExtendedUnit["steps"];
   /** What the gates get for a `Query`. Absent on an ungated listener. */
-  readonly query?: Pick<Submission, "sql" | "gated">;
+  readonly query?: UnitSubmission;
 }
 
 interface QueryUnit {
   state: "parked" | "sent" | "awaiting-interrupt";
   /** The changes of its batch that the server did not confirm yet, in message order. */
   readonly changes: BatchChange[];
+  readonly timeoutTrigger: boolean;
   handle?: StatementHandle;
   error?: string;
 }
@@ -149,12 +139,14 @@ interface RelayPhase {
   status: TransactionStatus;
   ready: boolean;
   readonly serverMajor: number;
+  needsTimeoutAssert: boolean;
   /** The proxy's own assert. Set while it is at the server. */
   asserted?: {
     /** The messages that are not part of its reply, for the client. */
     readonly held: Buffer[];
     /** Gets the server's bytes that the client did not get, as they arrived. */
     readonly done: (rest: Buffer) => void;
+    release?: () => void;
   };
   unit?: QueryUnit;
   gated?: GatedConnection;
@@ -251,6 +243,7 @@ class RelayConnection {
     const upstream = this.upstream();
     this.phase = { kind: "closed" };
     if (phase.kind === "relay") {
+      phase.asserted?.release?.();
       phase.gated?.close(new Error("tear: PostgreSQL connection closed"));
       // A sent unit may never get a ReadyForQuery. Release it after closing the gates connection.
       phase.unit?.handle?.done(phase.unit.error ?? "08006");
@@ -282,6 +275,7 @@ class RelayConnection {
     }
     if (this.left) return;
     this.left = true;
+    phase.asserted?.release?.();
     this.queued.length = 0;
     // Fails the units that the gates did not send.
     phase.gated.close(new Error("tear: PostgreSQL connection closed"));
@@ -416,7 +410,13 @@ class RelayConnection {
         let query: QueuedUnit["query"];
         if (this.binding.gates !== undefined) {
           const sql = readQuery(message.subarray(5));
-          query = { sql, gated: splitStatements(sql).length > 0 };
+          const statements = splitStatements(sql);
+          const timeoutTrigger = statements.some(isTimeoutTrigger);
+          if (timeoutTrigger && statements.length > 1) {
+            this.fatal("0A000", "a multi-statement Query with a timeout trigger is not supported; send the SET as its own query");
+            break;
+          }
+          query = { sql, gated: statements.length > 0, timeoutTrigger };
         }
         this.enqueue({ message, query });
         break;
@@ -460,25 +460,41 @@ class RelayConnection {
 
   private sendNext(): void {
     const phase = this.phase;
-    if (phase.kind !== "relay" || !phase.ready || phase.unit !== undefined) return;
+    if (phase.kind !== "relay" || !phase.ready || this.left || phase.unit !== undefined || phase.asserted !== undefined) return;
+    // Only the free connection can re-assert. In particular, a late cancel must have returned.
+    // In status E, an idle timeout can still fire until the client rolls back.
+    if (phase.needsTimeoutAssert && phase.status !== "E") {
+      if (this.partialReply) return;
+      phase.needsTimeoutAssert = false;
+      this.assertTimeouts(phase, (rest) => this.onUpstreamData(rest));
+      return;
+    }
     const next = this.queued.shift();
     if (next === undefined) return;
     const { message, steps, query } = next;
 
+    // No unit is in flight now, so the batch is read against what the server holds.
+    const batch = steps !== undefined && phase.gated !== undefined ? this.batches.submission(steps) : undefined;
+    if (batch?.unsafeAfterTimeoutTrigger) {
+      this.fatal("0A000", "an extended batch runs another statement that can wait or change a savepoint after a timeout trigger; " +
+        "send the SET in its own batch, with its own Sync");
+      return;
+    }
+    const submission = query ?? batch;
     const changes = steps?.filter((step): step is BatchChange => step.type !== "E") ?? [];
-    const unit: QueryUnit = { state: "parked", changes };
+    const unit: QueryUnit = { state: "parked", changes, timeoutTrigger: submission?.timeoutTrigger ?? false };
     const send = () => {
       unit.state = "sent";
       phase.upstream.write(message);
     };
     phase.unit = unit;
-    // No unit is in flight now, so the batch is read against what the server holds.
-    const submission = steps === undefined ? query : this.batches.submission(steps);
     if (phase.gated === undefined || submission === undefined) {
       send();
     } else {
       unit.handle = phase.gated.submit({
-        ...submission,
+        sql: submission.sql,
+        gated: submission.gated,
+        canWaitOnLock: submission.canWaitOnLock,
         send,
         fail: () => {
           if (this.phase === phase && !this.left) this.destroy();
@@ -492,7 +508,13 @@ class RelayConnection {
    * at the server, and send none before `done` runs. `done` must pass `rest` to `onUpstreamData`.
    */
   private assertTimeouts(phase: RelayPhase, done: (rest: Buffer) => void): void {
-    phase.asserted = { held: [], done };
+    const asserted: NonNullable<RelayPhase["asserted"]> = { held: [], done };
+    phase.asserted = asserted;
+    if (phase.gated !== undefined) {
+      const pending = new Promise<void>((resolve) => { asserted.release = resolve; });
+      void this.binding.gates?.track(phase.gated.name + ": timeout assert", pending);
+    }
+    // A simple Query discards any unnamed statement and portal the client kept across Sync.
     phase.upstream.write(buildQuery(timeoutAssert(phase.serverMajor)));
   }
 
@@ -511,8 +533,9 @@ class RelayConnection {
         }
         if (span.type === "Z") {
           phase.status = readReadyForQuery(body);
-          const { held, done } = phase.asserted!;
+          const { held, done, release } = phase.asserted!;
           phase.asserted = undefined;
+          release?.();
           // The framer read the whole chunk. Start again at this message boundary.
           this.backend = new MessageFramer();
           done(Buffer.concat([...held, chunk.subarray(span.body.byteOffset + span.body.length - chunk.byteOffset)]));
@@ -625,6 +648,7 @@ class RelayConnection {
 
   private endUnit(phase: RelayPhase, unit: QueryUnit): void {
     const complete = () => {
+      phase.needsTimeoutAssert ||= unit.timeoutTrigger;
       phase.unit = undefined;
       // Before `done`, so that the gates make no choice between the two.
       if (this.left) this.terminate(phase);
@@ -679,6 +703,7 @@ class RelayConnection {
           this.phase = {
             kind: "relay", upstream: phase.upstream, realKey: phase.realKey, status,
             ready: this.binding.probe === undefined, serverMajor: phase.serverMajor ?? 0,
+            needsTimeoutAssert: false,
           };
         } else if (phase.kind === "relay") {
           phase.status = status;

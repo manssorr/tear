@@ -1,4 +1,5 @@
 import { readBind, readClose, readExecute, readParse, type TargetKind } from "./protocol.ts";
+import { isTimeoutTrigger, needsNeutralTimeouts, splitStatements } from "./sql.ts";
 
 /** A change that one message makes on the server. The server confirms each one it applied. */
 export type BatchChange =
@@ -14,14 +15,15 @@ export interface ExtendedUnit {
   readonly steps: readonly BatchStep[];
 }
 
-/** What the gates need to know about a batch. */
-export interface BatchSubmission {
+/** SQL and scheduling information for one unit. */
+export interface UnitSubmission {
   /** Whether the batch holds an `Execute`. A batch with none is housekeeping. */
   readonly gated: boolean;
   /** The text of each executed statement. Undefined with no `Execute`, or with an unknown portal. */
   readonly sql?: string;
   /** True when the text cannot rule a lock wait out. Undefined leaves that to the text. */
   readonly canWaitOnLock?: true;
+  readonly timeoutTrigger: boolean;
 }
 
 /**
@@ -76,7 +78,7 @@ export class ExtendedBatches {
    * Reads a batch against what the server holds. Call it when the batch goes to the server, so
    * that the units in front of it have ended.
    */
-  submission(steps: readonly BatchStep[]): BatchSubmission {
+  submission(steps: readonly BatchStep[]): UnitSubmission & { readonly unsafeAfterTimeoutTrigger: boolean } {
     // What this batch itself names or closes, if the server accepts all of it.
     const statements = new Map<string, string | undefined>();
     const portals = new Map<string, string | undefined>();
@@ -103,6 +105,15 @@ export class ExtendedBatches {
     }
     const gated = executed.length > 0;
     const unknown = executed.some((text) => text === undefined);
+    let timeoutTrigger = false;
+    let unsafeAfterTimeoutTrigger = false;
+    for (const text of executed) {
+      const statements = text === undefined ? undefined : splitStatements(text);
+      unsafeAfterTimeoutTrigger ||= timeoutTrigger &&
+        (statements === undefined || statements.some(needsNeutralTimeouts));
+      // A Parse that fails can still mark the connection for an extra assert.
+      timeoutTrigger ||= statements?.some(isTimeoutTrigger) ?? false;
+    }
     return {
       gated,
       // The line breaks keep a `--` comment at the end of one statement from hiding the next one.
@@ -110,6 +121,8 @@ export class ExtendedBatches {
       // Parse analysis locks each relation that the statement names. A portal that the proxy does
       // not know can run anything.
       canWaitOnLock: parses || unknown ? true : undefined,
+      timeoutTrigger,
+      unsafeAfterTimeoutTrigger,
     };
   }
 

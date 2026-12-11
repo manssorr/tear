@@ -488,6 +488,13 @@ function takesNoLock(statement: readonly SqlToken[]): boolean {
     callsBlockingLock(statement, i));
 }
 
+/** True when a prior timeout trigger in the batch must be followed by its own Sync. */
+export function needsNeutralTimeouts(statement: readonly SqlToken[]): boolean {
+  const verb = upper(statement[0]);
+  // The lock-wait rule already covers ROLLBACK TO.
+  return verb === "SAVEPOINT" || verb === "RELEASE" || !takesNoLock(statement);
+}
+
 /** True when in doubt: only a plain `SELECT` and the statements that take no lock are ruled out. */
 function canWaitOnLock(sql: string): boolean {
   const statements = splitStatements(sql);
@@ -506,3 +513,30 @@ function endsTransaction(sql: string): boolean {
 }
 
 export const postgresDialect: SqlDialect = { summarizeSql, canWaitOnLock, endsTransaction };
+
+export const WATCHED_TIMEOUTS: ReadonlySet<string> = new Set([
+  "statement_timeout",
+  "lock_timeout",
+  "idle_in_transaction_session_timeout",
+  "idle_session_timeout",
+  "transaction_timeout",
+]);
+
+export function watchedTimeout(name: string): boolean {
+  return WATCHED_TIMEOUTS.has(name.toLowerCase().replaceAll("-", "_"));
+}
+
+const TIMEOUT_TRIGGER_VERBS = new Set(["SET", "RESET", "DISCARD"]);
+
+/** True when the statement must be followed by an assert of the watched timeouts. */
+export function isTimeoutTrigger(tokens: readonly SqlToken[]): boolean {
+  // UPDATE pg_settings and calls through SQL-level PREPARE and EXECUTE are outside this rule.
+  if (TIMEOUT_TRIGGER_VERBS.has(upper(tokens[0]))) return true;
+  return tokens.some((token, at) => {
+    if (!isName(token) || nameOf(token) !== "set_config" || !isPunct(tokens[at + 1], "(")) return false;
+    const name = tokens[at + 2];
+    // A backslash can encode part of a setting's name in an escape string.
+    return name?.kind !== "string" || !isPunct(tokens[at + 3], ",") ||
+      name.text.includes("\\") || watchedTimeout(name.text);
+  });
+}

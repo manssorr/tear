@@ -1,6 +1,6 @@
-import { expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { DbGates, type LockProbe } from "../../src/db/index.ts";
-import { postgresDialect, splitStatements, tokenizeSql } from "../../src/db/postgres/sql.ts";
+import { isTimeoutTrigger, postgresDialect, splitStatements, tokenizeSql } from "../../src/db/postgres/sql.ts";
 
 const { summarizeSql, canWaitOnLock, endsTransaction } = postgresDialect;
 
@@ -397,4 +397,34 @@ test("the tokenizer decodes many UESCAPE names in linear time", () => {
   // The first word, a name and a comma for each clause, and the last number.
   expect(tokens.length).toBe(2 * count + 2);
   expect(tokens.at(-3)).toEqual({ kind: "quoted", text: "dat" });
+});
+
+describe("PostgreSQL timeout triggers", () => {
+  // Catches: a trigger verb or a call that can set a watched timeout is missed
+  test("finds statements that can change a watched timeout", () => {
+    expectTable((sql) => splitStatements(sql).some(isTimeoutTrigger), [
+      ["SET lock_timeout = '5s'", true],
+      ["SET LOCAL statement_timeout = '120s'", true],
+      ["RESET lock_timeout", true],
+      ["RESET ALL", true],
+      ["DISCARD ALL", true],
+      ["SELECT set_config('lock_timeout', '5s', true)", true],
+      ["SELECT set_config($1, $2, true)", true],
+      [`SELECT pg_catalog."set_config"('LOCK_TIMEOUT', '5s', true)`, true],
+      ["SELECT set_config('app.audit' || $1, '5s', true)", true],
+      ["SELECT set_config($$statement_timeout$$, '5s', true)", true],
+      [String.raw`SELECT set_config(E'lock\x5ftimeout', '5s', true)`, true],
+    ]);
+  });
+
+  // Catches: text, comments and an unwatched literal add an assert
+  test("ignores statements that cannot change a watched timeout", () => {
+    expectTable((sql) => splitStatements(sql).some(isTimeoutTrigger), [
+      ["SELECT set_config('app.audit', $1, true)", false],
+      ["SELECT 'SET lock_timeout'", false],
+      ["UPDATE t SET lock_timeout = 1", false],
+      ["SELECT 1 /* SET lock_timeout; SELECT set_config($1, $2, true) */", false],
+      ["SELECT $$set_config('lock_timeout', '5s', true)$$", false],
+    ]);
+  });
 });

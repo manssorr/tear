@@ -21,6 +21,7 @@ import {
   buildReadyForQuery,
   buildStartupMessage,
   buildSync,
+  buildTerminate,
   readErrorResponse,
   readParameterStatus,
   readQuery,
@@ -651,15 +652,16 @@ describePostgres("PostgreSQL extended query gates (requires TEAR_POSTGRES)", () 
 /** A PostgreSQL peer whose replies the test controls at each unit boundary. */
 async function withPeer(
   run: (client: Wire, peer: Wire, socket: net.Socket, gates: DbGates) => Promise<void>,
-  lockWaits: { readonly waiting: () => boolean; readonly interrupted: (serverId: string) => void } = {
-    waiting: () => false,
-    interrupted: () => {},
-  },
+  options: {
+    readonly waiting?: () => boolean;
+    readonly interrupted?: (serverId: string) => void;
+    readonly quietWindowMs?: number;
+  } = {},
 ): Promise<void> {
   const dir = mkdtempSync(join(process.env["TMPDIR"] || "/tmp", "peer-"));
   const socketPath = join(dir, "pg.sock");
   const upstream = net.createServer();
-  const gates = new DbGates({ dialect: postgresDialect });
+  const gates = new DbGates({ dialect: postgresDialect, quietWindowMs: options.quietWindowMs });
   const proxy = new PostgresProxyListener({ socketPath, user: "app", database: "app", password: "test" });
   let client: Wire | undefined;
   let socket: net.Socket | undefined;
@@ -672,9 +674,9 @@ async function withPeer(
       probe: {
         track: async () => {},
         untrack: async () => {},
-        snapshot: async () => ({ waiting: new Set(lockWaits.waiting() ? ["4321"] : []), edges: [] }),
+        snapshot: async () => ({ waiting: new Set(options.waiting?.() ? ["4321"] : []), edges: [] }),
         interrupt: async (serverId) => {
-          lockWaits.interrupted(serverId);
+          options.interrupted?.(serverId);
           return "sent";
         },
         pendingInterrupt: () => undefined,
@@ -966,6 +968,147 @@ describe("PostgreSQL extended relay against a scripted peer", () => {
       const { type, body } = await client.next();
       expect(type).toBe("E");
       expect(readErrorResponse(body)).toContainEqual({ type: "C", value: "08P01" });
+    });
+  });
+});
+
+describe("PostgreSQL timeout re-assert on the wire", () => {
+  const set = "SET lock_timeout = '50ms'";
+  const select = "SELECT 1";
+
+  // Catches: a later unit passes an in-flight re-assert, or its ReadyForQuery leaks to the client
+  test("holds a unit queued while the re-assert is at the server", async () => {
+    await withPeer(async (client, peer, _socket, gates) => {
+      client.send(Buffer.concat([buildQuery(set), buildQuery(select)]));
+      expect(await readPeerQuery(peer)).toBe(set);
+      peer.send(buildReadyForQuery("T"));
+      expect((await client.next()).type).toBe("Z");
+      expect(await readPeerQuery(peer)).toMatch(/^SET statement_timeout = 0;/);
+
+      client.send(buildQuery("SELECT 2"));
+      const next = readPeerQuery(peer);
+      expect(await Promise.race([next, Bun.sleep(50).then(() => "held")])).toBe("held");
+      expect(gates.takeEvents().map(({ data }) => data.sql)).toEqual([set, set]);
+
+      peer.send(Buffer.concat([
+        COMMAND_COMPLETE,
+        buildReadyForQuery("T"),
+        buildParameterStatus("application_name", "app"),
+      ]));
+      expect(await next).toBe(select);
+      const status = await client.next();
+      expect(status.type).toBe("S");
+      expect(readParameterStatus(status.body)).toEqual(["application_name", "app"]);
+      peer.send(buildReadyForQuery("T"));
+      expect((await client.next()).type).toBe("Z");
+      expect(await readPeerQuery(peer)).toBe("SELECT 2");
+    });
+  });
+
+  // Catches: gates report idle while an assert holds a pipelined unit
+  test("tracks a re-assert until the peer replies", async () => {
+    await withPeer(async (client, peer, _socket, gates) => {
+      client.send(Buffer.concat([buildQuery(set), buildQuery(select)]));
+      expect(await readPeerQuery(peer)).toBe(set);
+      peer.send(buildReadyForQuery("I"));
+      expect(await readPeerQuery(peer)).toContain("SET lock_timeout = 0");
+
+      const settled = gates.settle();
+      expect(await Promise.race([settled, Bun.sleep(125).then(() => "pending")])).toBe("pending");
+      peer.send(buildReadyForQuery("I"));
+      expect(await readPeerQuery(peer)).toBe(select);
+      peer.send(buildReadyForQuery("I"));
+      expect(await settled).toMatchObject({ settled: true, reason: "idle", pendingIo: [] });
+    }, { quietWindowMs: 50 });
+  });
+
+  // Catches: closing the upstream leg leaves a re-assert tracked
+  test("releases the tracked re-assert when the peer closes", async () => {
+    await withPeer(async (client, peer, _socket, gates) => {
+      client.send(Buffer.concat([buildQuery(set), buildQuery(select)]));
+      expect(await readPeerQuery(peer)).toBe(set);
+      peer.send(buildReadyForQuery("I"));
+      expect((await client.next()).type).toBe("Z");
+      expect(await readPeerQuery(peer)).toContain("SET lock_timeout = 0");
+
+      peer.destroy();
+      expect(await client.nextOrClose()).toBeNull();
+      expect(await Promise.race([gates.settle(), Bun.sleep(500).then(() => "pending")]))
+        .toMatchObject({ settled: true, reason: "idle", pendingIo: [] });
+    }, { quietWindowMs: 50 });
+  });
+
+  // Catches: closing the client leg keeps the re-assert tracked while the backend exits
+  test("releases the tracked re-assert when the client terminates", async () => {
+    await withPeer(async (client, peer, _socket, gates) => {
+      client.send(buildQuery(set));
+      expect(await readPeerQuery(peer)).toBe(set);
+      peer.send(buildReadyForQuery("I"));
+      expect(await readPeerQuery(peer)).toContain("SET lock_timeout = 0");
+
+      client.send(buildTerminate());
+      expect((await peer.next()).type).toBe("X");
+      gates.pause();
+      expect(await gates.settle()).toMatchObject({ settled: false, pendingIo: ["c1: disconnect"] });
+      peer.destroy();
+    });
+  });
+
+  // Catches: a re-assert starts before the relay forwards the rest of a split notice
+  test("forwards a split notice before sending the re-assert", async () => {
+    await withPeer(async (client, peer) => {
+      const notice = buildErrorResponse({ severity: "NOTICE", code: "00000", message: "peer notice" });
+      notice[0] = "N".charCodeAt(0);
+      const split = 9;
+      client.send(Buffer.concat([buildQuery(set), buildQuery(select)]));
+      expect(await readPeerQuery(peer)).toBe(set);
+      peer.send(Buffer.concat([buildReadyForQuery("I"), notice.subarray(0, split)]));
+      expect((await client.next()).type).toBe("Z");
+      expect(await client.bytes(split)).toEqual(notice.subarray(0, split));
+
+      const assertion = readPeerQuery(peer);
+      expect(await Promise.race([assertion, Bun.sleep(50).then(() => "held")])).toBe("held");
+      peer.send(notice.subarray(split));
+      expect(await client.bytes(notice.length - split)).toEqual(notice.subarray(split));
+      expect(await assertion).toContain("SET lock_timeout = 0");
+
+      peer.send(buildReadyForQuery("I"));
+      expect(await readPeerQuery(peer)).toBe(select);
+    });
+  });
+
+  // Catches: the mark is lost in an aborted transaction or the assert runs before it recovers
+  test("defers the re-assert until ROLLBACK TO restores transaction status", async () => {
+    await withPeer(async (client, peer) => {
+      const rollback = "ROLLBACK TO SAVEPOINT a";
+      client.send(Buffer.concat([buildQuery(set), buildQuery(rollback), buildQuery(select)]));
+      expect(await readPeerQuery(peer)).toBe(set);
+      peer.send(buildReadyForQuery("E"));
+      expect(await readPeerQuery(peer)).toBe(rollback);
+      peer.send(buildReadyForQuery("T"));
+      expect(await readPeerQuery(peer)).toMatch(/^SET statement_timeout = 0;/);
+      peer.send(buildReadyForQuery("T"));
+      expect(await readPeerQuery(peer)).toBe(select);
+    });
+  });
+
+  // Catches: a literal for an unwatched setting adds an upstream round trip
+  test("sends only one assert for extended set_config on an unwatched setting", async () => {
+    await withPeer(async (client, peer) => {
+      // withPeer already read and answered the one startup assert.
+      client.send(Buffer.concat([
+        buildParse("", "SELECT set_config('app.audit', $1, true)"),
+        buildBind("", "", { values: [Buffer.from("on")] }),
+        buildExecute(""),
+        buildSync(),
+        buildQuery(select),
+      ]));
+      expect(await readPeerTypes(peer, 4)).toBe("PBES");
+      peer.send(buildReadyForQuery("I"));
+      const after = await readPeerQuery(peer);
+      const asserts = 1 + Number(after.startsWith("SET statement_timeout = 0;"));
+      expect(asserts).toBe(1);
+      expect(after).toBe(select);
     });
   });
 });
