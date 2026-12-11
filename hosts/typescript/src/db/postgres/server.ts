@@ -16,7 +16,7 @@ import {
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { connectPostgres } from "./client.ts";
+import { connectPostgres, PostgresServerError, quoteIdentifier, quoteLiteral, type PostgresClient } from "./client.ts";
 
 export interface PostgresServerOptions {
   /** Path to postgres. Defaults to TEAR_POSTGRES. */
@@ -35,6 +35,8 @@ export interface PostgresServerTarget {
 }
 
 const ADMIN_USER = "tear_admin";
+export const POSTGRES_TEMPLATE_DATABASE = "tear_template";
+const TEMPLATE_BUSY = "Close all connections to tear_template in setup() before you reset the trial database.";
 // This names the socket within each private directory. The server opens no TCP listener.
 const SOCKET_PORT = 5432;
 const SOCKET_PATH_LIMIT = 100;
@@ -67,6 +69,7 @@ type Lifecycle =
 export class PostgresServer {
   private readonly options: PostgresServerOptions;
   private lifecycle: Lifecycle = { phase: "idle" };
+  private lastReset: Promise<void> = Promise.resolve();
 
   constructor(options: PostgresServerOptions = {}) {
     this.options = options;
@@ -100,6 +103,60 @@ export class PostgresServer {
         this.lifecycle = { phase: "starting", done };
         return (await done).target;
       }
+    }
+  }
+
+  /** Creates the login role that owns the template and the trial databases. */
+  async createAppRole(user: string): Promise<void> {
+    await this.withAdmin(async (admin) => {
+      await admin.query(`CREATE ROLE ${quoteIdentifier(user)} LOGIN NOSUPERUSER`);
+    });
+  }
+
+  /** Creates the database that setup will fill, after the app role exists. */
+  async createTemplate(user: string): Promise<void> {
+    await this.withAdmin(async (admin) => {
+      await admin.query(`CREATE DATABASE ${quoteIdentifier(POSTGRES_TEMPLATE_DATABASE)} OWNER ${quoteIdentifier(user)}`);
+    });
+  }
+
+  /** Makes a trial database from the template, in call order. */
+  async resetDatabase(name: string, user: string): Promise<void> {
+    if (name === POSTGRES_TEMPLATE_DATABASE) throw new Error("The template database cannot be reset.");
+    const database = quoteIdentifier(name);
+    const owner = quoteIdentifier(user);
+
+    const reset = this.lastReset.then(() => this.withAdmin(async (admin) => {
+      const [sessions] = await admin.query(
+        `SELECT 1 FROM pg_catalog.pg_stat_activity WHERE datname = ${quoteLiteral(POSTGRES_TEMPLATE_DATABASE)} LIMIT 1`,
+      );
+      if (sessions!.rows.length > 0) throw new Error(TEMPLATE_BUSY);
+
+      await admin.query(`DROP DATABASE IF EXISTS ${database} WITH (FORCE)`);
+      try {
+        await admin.query(
+          `CREATE DATABASE ${database} TEMPLATE ${quoteIdentifier(POSTGRES_TEMPLATE_DATABASE)} OWNER ${owner}`,
+        );
+      } catch (error) {
+        // A connection can reach the template after the first check and before CREATE locks it.
+        if (error instanceof PostgresServerError && error.code === "55006") {
+          throw new Error(TEMPLATE_BUSY, { cause: error });
+        }
+        throw error;
+      }
+    }));
+    this.lastReset = reset.catch(() => {});
+    await reset;
+  }
+
+  private async withAdmin(run: (admin: PostgresClient) => Promise<void>): Promise<void> {
+    const state = this.lifecycle;
+    if (state.phase !== "running") throw new Error("PostgreSQL server is not running: call start() first");
+    const admin = await connectPostgres({ socketPath: state.server.target.socketPath, user: ADMIN_USER, database: "postgres" });
+    try {
+      await run(admin);
+    } finally {
+      await admin.close();
     }
   }
 
