@@ -57,6 +57,8 @@ export interface Submission {
    * not: it is sent as soon as it reaches the head of its connection, still in order.
    */
   readonly gated: boolean;
+  /** Overrides what the dialect says about `sql`, for a command whose text the adapter does not know. */
+  readonly canWaitOnLock?: boolean;
   /** Sends the command to the server now. The adapter calls `handle.done()` when it finished. */
   send(): void;
   /** Fails the command without sending it (teardown, or the connection closing). */

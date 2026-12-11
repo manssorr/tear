@@ -1022,7 +1022,8 @@ export class DbGatesCore implements HostScheduler {
     // Only a statement that can take a lock can be blocked on one (the dialect decides). A plain
     // read reported waiting is a probe false positive: timing it out would manufacture a lock
     // timeout in an app that never waited on a row.
-    const candidates = waiting.filter((item) => item.sql !== undefined && this.dialect.canWaitOnLock(item.sql));
+    const candidates = waiting.filter((item) =>
+      item.submission?.canWaitOnLock ?? (item.sql !== undefined && this.dialect.canWaitOnLock(item.sql)));
     if (candidates.length === 0) {
       return { kind: "io", pendingIo: waiting.map((item) => `${item.label} is marked waiting but its statement takes no lock`) };
     }

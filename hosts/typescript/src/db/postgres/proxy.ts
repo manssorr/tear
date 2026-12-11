@@ -2,7 +2,8 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import net from "node:net";
 import { raw } from "../../system/raw.ts";
 import type { DbGates } from "../gates.ts";
-import type { GatedConnection, StatementHandle } from "../types.ts";
+import type { GatedConnection, StatementHandle, Submission } from "../types.ts";
+import { ExtendedBatches } from "./extended.ts";
 import type { ScopedLockProbe } from "./probe.ts";
 import {
   MessageFramer,
@@ -113,9 +114,10 @@ export type PostgresProxyBinding =
   | { readonly gates: DbGates; readonly probe: ScopedLockProbe }
   | { readonly gates?: undefined; readonly probe?: Pick<ScopedLockProbe, "track" | "untrack"> };
 
-interface QueuedQuery {
+/** A unit that waits for its turn. It has no submission on an ungated listener. */
+interface QueuedUnit {
   readonly message: Buffer;
-  readonly sql?: string;
+  readonly submission?: Pick<Submission, "sql" | "gated" | "canWaitOnLock">;
 }
 
 interface QueryUnit {
@@ -147,7 +149,10 @@ class RelayConnection {
   private readonly backend = new MessageFramer();
   private readonly frontendMessage = new WholeMessage();
   private readonly backendMessage = new WholeMessage();
-  private readonly queued: QueuedQuery[] = [];
+  private readonly queued: QueuedUnit[] = [];
+  private readonly batches = new ExtendedBatches();
+  /** Whether the client got only a part of the last backend message. */
+  private partialReply = false;
   private readonly client: net.Socket;
   private readonly options: PostgresProxyOptions;
   private readonly passwordDigest: Buffer;
@@ -215,6 +220,7 @@ class RelayConnection {
       phase.unit?.handle?.done(phase.unit.error ?? "08006");
     }
     this.queued.length = 0;
+    this.batches.clear();
     raw.clearTimeout(this.startupDeadline);
     if (this.tracked !== undefined) {
       this.leaving(this.binding.probe!.untrack(this.tracked));
@@ -232,6 +238,11 @@ class RelayConnection {
 
   private fatal(code: string, message: string): void {
     if (this.phase.kind === "closed") return;
+    // Inside a backend message the client would read the FATAL as part of that message.
+    if (this.partialReply) {
+      this.destroy();
+      return;
+    }
     this.client.write(buildErrorResponse({ severity: "FATAL", code, message: "tear: " + message }));
     this.finish();
   }
@@ -328,14 +339,48 @@ class RelayConnection {
       case "Q": {
         const message = this.frontendMessage.push(span);
         if (message === undefined) break;
-        const sql = this.binding.gates === undefined ? undefined : readQuery(message.subarray(5));
-        this.queued.push({ message, sql });
-        this.sendNext();
+        if (this.batches.open) {
+          this.fatal("0A000", "a simple Query inside an extended batch is not supported; send Sync first");
+          break;
+        }
+        let submission: QueuedUnit["submission"];
+        if (this.binding.gates !== undefined) {
+          const sql = readQuery(message.subarray(5));
+          submission = { sql, gated: splitStatements(sql).length > 0 };
+        }
+        this.enqueue({ message, submission });
+        break;
+      }
+      case "P":
+      case "B":
+      case "D":
+      case "E":
+      case "C": {
+        const message = this.frontendMessage.push(span);
+        if (message !== undefined) this.batches.add(span.type, message);
+        break;
+      }
+      case "S": {
+        const sync = this.frontendMessage.push(span);
+        if (sync === undefined) break;
+        const { message, executes, sql } = this.batches.end(sync);
+        const submission = this.binding.gates === undefined ? undefined : {
+          sql,
+          gated: executes,
+          // With a portal that the proxy does not know, nothing rules a lock wait out.
+          canWaitOnLock: executes && sql === undefined ? true : undefined,
+        };
+        this.enqueue({ message, submission });
         break;
       }
       default:
-        this.fatal("0A000", "only simple Query and Terminate messages are supported");
+        this.fatal("0A000", "only Query, Parse, Bind, Describe, Execute, Close, Sync and Terminate messages are supported");
     }
+  }
+
+  private enqueue(unit: QueuedUnit): void {
+    this.queued.push(unit);
+    this.sendNext();
   }
 
   private openUpstream(packet: Buffer): void {
@@ -353,9 +398,9 @@ class RelayConnection {
   private sendNext(): void {
     const phase = this.phase;
     if (phase.kind !== "relay" || !phase.ready || phase.unit !== undefined) return;
-    const query = this.queued.shift();
-    if (query === undefined) return;
-    const { message, sql } = query;
+    const next = this.queued.shift();
+    if (next === undefined) return;
+    const { message, submission } = next;
 
     const unit: QueryUnit = { sent: false };
     const send = () => {
@@ -363,12 +408,11 @@ class RelayConnection {
       phase.upstream.write(message);
     };
     phase.unit = unit;
-    if (phase.gated === undefined || sql === undefined) {
+    if (phase.gated === undefined || submission === undefined) {
       send();
     } else {
       unit.handle = phase.gated.submit({
-        sql,
-        gated: splitStatements(sql).length > 0,
+        ...submission,
         send,
         fail: () => {
           if (this.phase === phase) this.destroy();
@@ -381,6 +425,7 @@ class RelayConnection {
     if (this.phase.kind === "closed") return;
     const writes: Buffer[] = [];
     let close = false;
+    let partial = this.partialReply;
     const starting = this.phase.kind === "upstream-startup";
     try {
       for (const span of this.backend.push(chunk)) {
@@ -405,6 +450,7 @@ class RelayConnection {
           default:
             if (span.header !== undefined) writes.push(span.header);
             if (span.body.length > 0) writes.push(span.body);
+            partial = !span.end;
         }
         if (close) break;
       }
@@ -412,6 +458,7 @@ class RelayConnection {
       // The upstream stream might already end in a partial frame. Close without injecting bytes.
       close = true;
     }
+    this.partialReply = partial;
     if (!close && starting && this.serverId !== undefined && this.binding.probe !== undefined) this.register(writes);
     else this.deliver(writes, close);
   }
