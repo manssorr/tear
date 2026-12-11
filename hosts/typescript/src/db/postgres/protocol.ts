@@ -1,4 +1,5 @@
 /** PostgreSQL 3.0 wire bytes and UTF-8 strings. The caller supplies chunks and owns all I/O. */
+import { isUtf8 } from "node:buffer";
 
 const CANCEL_REQUEST = 80877102;
 const SSL_REQUEST = 80877103;
@@ -41,6 +42,12 @@ function cstringEnd(bytes: Buffer, start: number): number {
 function readCString(bytes: Buffer, start = 0): { readonly value: string; readonly end: number } {
   const end = cstringEnd(bytes, start);
   return { value: bytes.toString("utf8", start, end - 1), end };
+}
+
+/** Result text is strict: a byte that is not UTF-8 throws and is never replaced. */
+function resultText(bytes: Buffer, message: string): string {
+  if (!isUtf8(bytes)) throw new ProtocolError("invalid UTF-8 in " + message + "; client_encoding must be UTF8 only");
+  return bytes.toString("utf8");
 }
 
 function cstring(value: string): Buffer {
@@ -230,6 +237,11 @@ export function buildNegotiateProtocolVersion(minor: number, unrecognizedOptions
   return buildMessage("v", [int32(version), int32(unrecognizedOptions.length), ...unrecognizedOptions.map(cstring)]);
 }
 
+export function readParameterStatus(body: Buffer): readonly [name: string, value: string] {
+  const name = readCString(body);
+  return [name.value, readFinalCString(body, "ParameterStatus", name.end)];
+}
+
 export function readBackendKeyData(body: Buffer): BackendKey {
   requireSize(body, 8, "BackendKeyData");
   return readKey(body);
@@ -248,6 +260,54 @@ export function readReadyForQuery(body: Buffer): TransactionStatus {
     throw new ProtocolError("invalid ReadyForQuery status");
   }
   return status;
+}
+
+/** The authentication request code: 0 is AuthenticationOk. Method data stays unread. */
+export function readAuthentication(body: Buffer): number {
+  if (body.length < 4) throw new ProtocolError("invalid Authentication length");
+  return body.readInt32BE(0);
+}
+
+// Table OID, column number, type OID, type size, type modifier and format code.
+const FIELD_BYTES = 18;
+
+/** Reads the column names of a RowDescription. */
+export function readRowDescription(body: Buffer): string[] {
+  if (body.length < 2) throw new ProtocolError("invalid RowDescription length");
+  const names: string[] = [];
+  let offset = 2;
+  for (let left = body.readUInt16BE(0); left > 0; left--) {
+    const end = cstringEnd(body, offset);
+    names.push(resultText(body.subarray(offset, end - 1), "RowDescription"));
+    offset = end + FIELD_BYTES;
+  }
+  requireSize(body, offset, "RowDescription");
+  return names;
+}
+
+/** Reads a text-format DataRow. NULL is null. */
+export function readDataRow(body: Buffer): (string | null)[] {
+  if (body.length < 2) throw new ProtocolError("invalid DataRow length");
+  const values: (string | null)[] = [];
+  let offset = 2;
+  for (let left = body.readUInt16BE(0); left > 0; left--) {
+    if (offset + 4 > body.length) throw new ProtocolError("truncated DataRow");
+    const length = body.readInt32BE(offset);
+    offset += 4;
+    if (length === -1) {
+      values.push(null);
+      continue;
+    }
+    if (length < 0 || offset + length > body.length) throw new ProtocolError("invalid DataRow value length");
+    values.push(resultText(body.subarray(offset, offset + length), "DataRow"));
+    offset += length;
+  }
+  requireSize(body, offset, "DataRow");
+  return values;
+}
+
+export function readCommandComplete(body: Buffer): string {
+  return readFinalCString(body, "CommandComplete");
 }
 
 export function buildReadyForQuery(status: TransactionStatus): Buffer {

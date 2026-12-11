@@ -16,6 +16,7 @@ import {
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { connectPostgres } from "./client.ts";
 
 export interface PostgresServerOptions {
   /** Path to postgres. Defaults to TEAR_POSTGRES. */
@@ -170,7 +171,6 @@ export class PostgresServer {
       const datadir = path.join(directory, "data");
       const socketPath = path.join(directory, ".s.PGSQL." + SOCKET_PORT);
       const log = path.join(directory, "postgres.log");
-      const pidFile = path.join(datadir, "postmaster.pid");
       if (Buffer.byteLength(socketPath) > SOCKET_PATH_LIMIT) {
         throw new Error(
           "PostgreSQL server: socket path exceeds " + SOCKET_PATH_LIMIT + " bytes; set root to a shorter directory: " + socketPath,
@@ -228,7 +228,7 @@ deadlock_timeout = '20ms'
       } finally {
         closeSync(fd);
       }
-      await waitReady(child, socketPath, pidFile, log);
+      await waitReady(child, socketPath, log);
       child.unref(); // The host can finish its script while its server is idle.
       return {
         child,
@@ -363,23 +363,25 @@ function isRunning(child: Child): boolean {
   return child.exitCode === null && child.signalCode === null;
 }
 
-async function waitReady(child: Child, socketPath: string, pidFile: string, log: string): Promise<void> {
+/** Ready means that a client completes the startup handshake on the socket. */
+async function waitReady(child: Child, socketPath: string, log: string): Promise<void> {
   const deadline = performance.now() + START_TIMEOUT_MS;
-  while (isRunning(child)) {
-    if (statSync(socketPath, { throwIfNoEntry: false })?.isSocket()) {
-      try {
-        const lines = readFileSync(pidFile, "utf8").split("\n");
-        // PostgreSQL pads the status on line 8. Line 1 identifies the postmaster.
-        if (lines[0] === String(child.pid) && lines[7]?.trim() === "ready") return;
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      }
+  let refusal = "";
+  while (isRunning(child) && performance.now() < deadline) {
+    try {
+      const signal = AbortSignal.timeout(Math.ceil(deadline - performance.now()));
+      const client = await connectPostgres({ socketPath, user: ADMIN_USER, database: "postgres", signal });
+      await client.close();
+      return;
+    } catch (error) {
+      // No socket yet, or the server is still starting.
+      refusal = (error as Error).message;
     }
-    if (performance.now() >= deadline) break;
     await Bun.sleep(20);
   }
   const reason = isRunning(child) ? "did not become ready" : "exited during startup";
-  throw new Error("PostgreSQL server: postgres " + reason + "\n" + readFileSync(log, "utf8").slice(-4000));
+  const output = readFileSync(log, "utf8").slice(-4000);
+  throw new Error("PostgreSQL server: postgres " + reason + " (" + refusal + ")\n" + output);
 }
 
 async function shutdown(server: RunningServer): Promise<void> {
