@@ -53,6 +53,8 @@ export interface ScopedLockProbe extends LockProbe {
   interrupt(serverId: string): Promise<"sent" | "not sent">;
   /** The interrupt for this backend, including time spent queued before the socket write. */
   pendingInterrupt(serverId: string): Promise<"sent" | "not sent"> | undefined;
+  /** Breaks the cancel barrier when the trial itself is ending and no more units can run. */
+  stopInterrupts(): void;
 }
 
 export interface ScopedLockProbeOptions {
@@ -108,6 +110,8 @@ class ScopedProbe implements ScopedLockProbe {
   /** The last cancel written to the monitor. Operations run one at a time, so no other is on the way. */
   private cancel: { readonly serverId: string; readonly answered: Promise<void> } | undefined;
   private readonly interrupts = new Map<string, Promise<"sent" | "not sent">>();
+  private stoppingInterrupts = false;
+  private openingInterrupt: AbortController | undefined;
   /** The open monitor, if there is one. */
   private monitor: PostgresClient | undefined;
   /** Gives up the snapshot in flight. */
@@ -157,9 +161,16 @@ class ScopedProbe implements ScopedLockProbe {
       throw new Error(`scopedLockProbe: does not track "${serverId}", so does not cancel it`);
     }
     const interrupt = this.operation(async () => {
-      const monitor = await this.bounded(new AbortController(), "connect", (signal) => this.open(signal));
+      if (this.stoppingInterrupts || this.tracked.get(serverId) !== registration) return "not sent";
+      const opening = (this.openingInterrupt = new AbortController());
+      let monitor: PostgresClient;
+      try {
+        monitor = await this.bounded(opening, "connect", (signal) => this.open(signal));
+      } finally {
+        this.openingInterrupt = undefined;
+      }
       // No await between this check and the write: an `untrack` finds one or the other.
-      if (this.tracked.get(serverId) !== registration) return "not sent";
+      if (this.stoppingInterrupts || this.tracked.get(serverId) !== registration) return "not sent";
       const reply = monitor.query("SELECT pg_cancel_backend(" + serverId + ")");
       this.cancel = { serverId, answered: reply.then(ignore, ignore) };
       // Ring 3: this bounds the host's own wait for a server that stopped answering. The raw timer
@@ -173,6 +184,7 @@ class ScopedProbe implements ScopedLockProbe {
         this.options.onOutcomeUnknown?.(serverId);
         throw new CancelOutcomeUnknownError(serverId, error);
       } finally {
+        this.cancel = undefined;
         raw.clearTimeout(deadline);
       }
       return "sent";
@@ -187,6 +199,12 @@ class ScopedProbe implements ScopedLockProbe {
 
   pendingInterrupt(serverId: string): Promise<"sent" | "not sent"> | undefined {
     return this.interrupts.get(serverId);
+  }
+
+  stopInterrupts(): void {
+    this.stoppingInterrupts = true;
+    this.openingInterrupt?.abort(new Error(CLOSED));
+    if (this.cancel !== undefined) void this.monitor?.close();
   }
 
   close(): void {

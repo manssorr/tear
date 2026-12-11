@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import {
   PostgresServer,
@@ -76,7 +76,11 @@ describePostgres("owned PostgreSQL server (requires TEAR_POSTGRES)", () => {
     return binary;
   }
 
-  function standInPostgres(beforeListen: readonly string[] = [], beforeReply: readonly string[] = []): string {
+  function standInPostgres(
+    beforeListen: readonly string[] = [],
+    beforeReply: readonly string[] = [],
+    afterListen: readonly string[] = [],
+  ): string {
     const postmaster = path.join(root, "postmaster.ts");
     writeFileSync(postmaster, [
       "import { appendFileSync, existsSync, writeFileSync } from 'node:fs';",
@@ -92,6 +96,7 @@ describePostgres("owned PostgreSQL server (requires TEAR_POSTGRES)", () => {
       "}",
       "Bun.listen({ unix: socket, socket: { data: reply } });",
       "writeFileSync(path.join(data, 'postmaster.pid'), [process.pid, '', '', '', '', '', '', 'ready'].join('\\n'));",
+      ...afterListen,
     ].join("\n"));
     fakeBinary("initdb", 'mkdir -m 700 "$2"');
     return fakeBinary("postgres", [
@@ -233,6 +238,37 @@ describePostgres("owned PostgreSQL server (requires TEAR_POSTGRES)", () => {
     if (existsSync(file)) return JSON.parse(readFileSync(file, "utf8")) as PostgresServerTarget;
   }
 
+  // Catches: a stale-initdb sweep leaves old files, or removes a run still in use
+  test("sweeps abandoned runs but keeps open runs and paths outside its root", async () => {
+    const privateRoot = path.join(root, "tear-pg-" + process.getuid!());
+    mkdirSync(privateRoot, { mode: 0o700 });
+    const abandoned = path.join(privateRoot, "run-abandoned");
+    const open = path.join(privateRoot, "run-open");
+    const livePid = path.join(privateRoot, "run-live");
+    const outside = path.join(root, "outside");
+    for (const dir of [abandoned, open, livePid, outside]) mkdirSync(path.join(dir, "data"), { recursive: true });
+    const linked = path.join(privateRoot, "run-link");
+    symlinkSync(outside, linked);
+    const holder = Bun.spawn([process.execPath, "-e", "console.log('ready'); setInterval(() => {}, 1_000)"], {
+      cwd: open,
+      stdout: "pipe",
+      stderr: "inherit",
+    });
+    try {
+      const line = await holder.stdout.getReader().read();
+      expect(new TextDecoder().decode(line.value)).toBe("ready\n");
+      writeFileSync(path.join(livePid, "data", "postmaster.pid"), String(holder.pid) + "\n");
+      const server = makeServer();
+      await start(server);
+      expect(existsSync(abandoned)).toBe(false);
+      for (const dir of [open, livePid, linked, outside]) expect(existsSync(dir)).toBe(true);
+    } finally {
+      holder.kill("SIGTERM");
+      await holder.exited;
+      for (const dir of [abandoned, open, livePid, linked, outside]) rmSync(dir, { recursive: true, force: true });
+    }
+  }, 15_000);
+
   // Catches: process.exit leaves the owned postmaster and its run directory behind
   test("cleans up the postmaster when the host calls process.exit", async () => {
     await withHost("process.exit(0);", async (host, file, stderr) => {
@@ -244,11 +280,93 @@ describePostgres("owned PostgreSQL server (requires TEAR_POSTGRES)", () => {
     });
   }, 15_000);
 
-  function sharedMemoryCount(): number {
+  function sharedMemorySegments(): string[] {
     const snapshot = Bun.spawnSync(["ipcs", "-m"]);
     if (snapshot.exitCode !== 0) throw new Error("ipcs failed: " + snapshot.stderr.toString());
-    return snapshot.stdout.toString().split("\n").filter((line) => /^\s*(?:m\s+\d+|0x[\da-f]+\s+\d+)\s/i.test(line)).length;
+    return snapshot.stdout.toString().split("\n").flatMap((line) => {
+      const match = /^\s*(?:m|0x[\da-f]+)\s+(\d+)\s/i.exec(line);
+      return match ? [match[1]!] : [];
+    });
   }
+
+  function sharedMemoryCount(): number {
+    return sharedMemorySegments().length;
+  }
+
+  // This fixture creates one private segment and deliberately leaves it on exit.
+  function standInWithSharedMemory(record: string): string {
+    return standInPostgres([], [], [
+      "import { dlopen, FFIType } from 'bun:ffi';",
+      "const libc = dlopen('/usr/lib/libSystem.B.dylib', {",
+      "  shmget: { args: [FFIType.i32, FFIType.u64, FFIType.i32], returns: FFIType.i32 },",
+      "});",
+      "const segment = libc.symbols.shmget(0, 4096n, 0o600);",
+      "if (segment < 0) throw new Error('fixture could not create its own shared memory');",
+      "writeFileSync(" + JSON.stringify(record) + ", String(segment));",
+      "writeFileSync(path.join(data, 'postmaster.pid'),",
+      "  [process.pid, data, '', '', '', '', '0 ' + segment, 'ready'].join('\\n'));",
+    ]);
+  }
+
+  function cleanFixtureSegment(record: string): void {
+    if (!existsSync(record)) return;
+    const segment = readFileSync(record, "utf8");
+    if (sharedMemorySegments().includes(segment)) {
+      const removed = Bun.spawnSync(["ipcrm", "-m", segment]);
+      expect(removed.exitCode).toBe(0);
+    }
+    expect(sharedMemorySegments()).not.toContain(segment);
+  }
+
+  const testSharedMemory = process.platform === "darwin" ? test : test.skip;
+
+  // Catches: the guard only removes shared memory after SIGKILL
+  testSharedMemory("removes an owned segment after a postmaster exits with SIGTERM", async () => {
+    const record = path.join(root, "segment");
+    const server = makeServer({ binary: standInWithSharedMemory(record) });
+    try {
+      const { pid } = await start(server);
+      const segment = readFileSync(record, "utf8");
+      expect(sharedMemorySegments()).toContain(segment);
+      process.kill(pid, "SIGTERM");
+      await waitUntil(() => !alive(pid), "The stand-in postmaster did not exit");
+      await waitUntil(() => !sharedMemorySegments().includes(segment), "The guard left the owned segment");
+    } finally {
+      try {
+        await server.stop();
+      } finally {
+        cleanFixtureSegment(record);
+      }
+    }
+  }, 15_000);
+
+  // Catches: removing a stale run first loses the identity of its owned shared memory
+  testSharedMemory("removes an abandoned run's segment before deleting the PID file", async () => {
+    const directory = path.join(root, "tear-pg-" + process.getuid!(), "run-stale");
+    const datadir = path.join(directory, "data");
+    const record = path.join(root, "segment");
+    const binary = standInWithSharedMemory(record);
+    mkdirSync(datadir, { recursive: true, mode: 0o700 });
+    const stale = Bun.spawn([binary, "-D", datadir], { stdin: "ignore", stdout: "ignore", stderr: "inherit" });
+    try {
+      await waitUntil(() => (
+        existsSync(record) && readFileSync(path.join(datadir, "postmaster.pid"), "utf8").includes("0 " + readFileSync(record, "utf8"))
+      ), "The stand-in postmaster did not record its segment");
+      const segment = readFileSync(record, "utf8");
+      stale.kill("SIGTERM");
+      await stale.exited;
+      expect(sharedMemorySegments()).toContain(segment);
+
+      await start(makeServer());
+      expect(existsSync(directory)).toBe(false);
+      expect(sharedMemorySegments()).not.toContain(segment);
+    } finally {
+      if (stale.exitCode === null && stale.signalCode === null) stale.kill("SIGTERM");
+      await stale.exited;
+      cleanFixtureSegment(record);
+      rmSync(directory, { recursive: true, force: true });
+    }
+  }, 15_000);
 
   function signalFixtureGroup(pgid: number, signal: NodeJS.Signals): void {
     try {
@@ -351,12 +469,12 @@ describePostgres("owned PostgreSQL server (requires TEAR_POSTGRES)", () => {
     });
   }, 15_000);
 
-  // Catches: cleanup re-raises a signal that the host already handles
-  test("delivers SIGTERM to the host's own listener once", async () => {
+  // Catches: cleanup re-raises SIGTERM after the host's earlier once listener removes itself
+  test("lets a once SIGTERM listener registered before tear finish its cleanup", async () => {
     const count = path.join(root, "sigterm-count");
-    const script = [
+    const beforeStart = [
       "let received = 0;",
-      "process.on('SIGTERM', () => {",
+      "process.once('SIGTERM', () => {",
       "  received += 1;",
       "  if (received !== 1) return;",
       "  setTimeout(() => {",
@@ -366,7 +484,7 @@ describePostgres("owned PostgreSQL server (requires TEAR_POSTGRES)", () => {
       "});",
       "setInterval(() => {}, 1_000);",
     ].join("\n");
-    await withHost(script, async (host, file, stderr) => {
+    await withHost("", async (host, file, stderr) => {
       await waitUntil(() => existsSync(file), "Fixture host did not start PostgreSQL");
       host.kill("SIGTERM");
       const code = await host.exited;
@@ -375,7 +493,34 @@ describePostgres("owned PostgreSQL server (requires TEAR_POSTGRES)", () => {
       const target = readTarget(file)!;
       expect(alive(target.pid)).toBe(false);
       expect(existsSync(target.directory)).toBe(false);
-    }, { binary: standInPostgres() });
+    }, { binary: standInPostgres(), beforeStart });
+  }, 15_000);
+
+  // Catches: a once listener re-sends SIGTERM during the drain and the host stays alive
+  test("re-raises a once listener's repeat SIGTERM after the drain", async () => {
+    const binary = standInPostgres([
+      "process.on('SIGINT', () => setTimeout(() => process.exit(0), 250));",
+    ]);
+    const beforeStart = [
+      "process.once('SIGTERM', () => process.kill(process.pid, 'SIGTERM'));",
+      "setInterval(() => {}, 1_000);",
+    ].join("\n");
+    await withHost("", async (host, file) => {
+      await waitUntil(() => existsSync(file), "Fixture host did not start PostgreSQL");
+      host.kill("SIGTERM");
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        expect(await Promise.race([
+          host.exited.then(() => host.signalCode),
+          new Promise<string>((resolve) => { timer = setTimeout(() => resolve("host stayed alive"), 2_000); }),
+        ])).toBe("SIGTERM");
+      } finally {
+        clearTimeout(timer);
+      }
+      const target = readTarget(file)!;
+      expect(alive(target.pid)).toBe(false);
+      expect(existsSync(target.directory)).toBe(false);
+    }, { binary, beforeStart });
   }, 15_000);
 
   // Catches: SIGHUP to the host's process group leaves PostgreSQL and its files behind
@@ -491,8 +636,7 @@ describePostgres("owned PostgreSQL server (requires TEAR_POSTGRES)", () => {
           writeFileSync(finishVersion, "");
           writeFileSync(finishPostmaster, "");
         }
-        await host.exited;
-        expect(host.signalCode).toBe("SIGTERM");
+        expect(await host.exited).toBe(0);
         if (versionPending) {
           expect(readFileSync(lateError, "utf8")).toContain("interrupted by a host signal");
           expect(existsSync(path.join(root, "late"))).toBe(false);
@@ -563,6 +707,22 @@ describePostgres("owned PostgreSQL server (requires TEAR_POSTGRES)", () => {
     const binary = path.join(root, "missing", "postgres");
     await expect(makeServer({ binary }).start()).rejects.toThrow(/TEAR_POSTGRES.*not an executable file/);
   });
+
+  // Catches: the guard dies when its watched file disappears and leaves the postmaster alive
+  test("stops its postmaster when the watched run file disappears", async () => {
+    const server = makeServer({ binary: standInPostgres() });
+    const { directory, pid } = await start(server);
+    try {
+      rmSync(path.join(directory, "exit-request"));
+      await waitUntil(() => !alive(pid), "The postmaster survived removal of the watched file");
+      await server.stop();
+      expect(existsSync(directory)).toBe(false);
+    } finally {
+      if (alive(pid)) process.kill(pid, "SIGQUIT");
+      await waitUntil(() => !alive(pid), "The fixture postmaster did not stop");
+      rmSync(directory, { recursive: true, force: true });
+    }
+  }, 15_000);
 
   // Catches: start returns the previous target after its postmaster dies
   test("reports postgres.log if the postmaster dies before a second start call", async () => {

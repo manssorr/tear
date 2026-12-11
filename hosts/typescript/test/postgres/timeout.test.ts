@@ -47,8 +47,8 @@ async function holdCancel(trial: PostgresTrial) {
   const socketPath = path.join(directory, ".s.PGSQL." + port);
   const real = path.join(directory, ".s.real");
   const sockets = new Set<net.Socket>();
-  let release!: (send: () => void) => void;
-  const requested = new Promise<() => void>((resolve) => (release = resolve));
+  let release!: (request: { send(): void; drop(): void }) => void;
+  const requested = new Promise<{ send(): void; drop(): void }>((resolve) => (release = resolve));
   const relay = net.createServer((near) => {
     const far = net.connect({ path: real });
     sockets.add(near);
@@ -62,7 +62,7 @@ async function holdCancel(trial: PostgresTrial) {
     }
     far.on("data", (chunk) => void near.write(chunk));
     near.on("data", (chunk) => {
-      if (chunk.includes("pg_cancel_backend(")) release(() => far.write(chunk));
+      if (chunk.includes("pg_cancel_backend(")) release({ send: () => void far.write(chunk), drop: () => near.destroy() });
       else far.write(chunk);
     });
   });
@@ -254,7 +254,7 @@ describePostgres("tear-chosen PostgreSQL lock timeouts (requires TEAR_POSTGRES)"
         buildSync(),
       ]));
       const firstReply = reply(wire);
-      const sendCancel = await Promise.race([
+      const cancel = await Promise.race([
         relay.requested,
         firstReply.then(() => { throw new Error("the waiting unit ended before the cancel request"); }),
       ]);
@@ -265,7 +265,7 @@ describePostgres("tear-chosen PostgreSQL lock timeouts (requires TEAR_POSTGRES)"
       // Keep an early Parse on its lock until the cancel reaches it. Otherwise free the table
       // now, so the Parse can finish without another lock wait after the cancel returns.
       if (!sentEarly) await blocker.query("COMMIT");
-      sendCancel();
+      cancel.send();
       expect(await reply(wire)).toEqual({ types: "1Z", codes: [], data: undefined });
       expect(sentEarly).toBe(false);
     } finally {
@@ -277,4 +277,97 @@ describePostgres("tear-chosen PostgreSQL lock timeouts (requires TEAR_POSTGRES)"
       }
     }
   }, 15_000);
+  async function completedWithCancelHeld(trial: PostgresTrial, wire: Wire, requested: Awaited<ReturnType<typeof holdCancel>>["requested"]) {
+    const holder = await open(trial.adminUrl);
+    await holder.query("BEGIN");
+    await holder.query(LOCK_FIRST);
+
+    const { username, password, pathname } = new URL(trial.url);
+    wire.send(buildStartupMessage([["user", username], ["database", pathname.slice(1)]]));
+    expect((await wire.next()).type).toBe("R");
+    wire.send(buildPasswordMessage(password));
+    await reply(wire);
+    wire.send(buildQuery("SELECT pg_backend_pid()"));
+    const pid = Number((await reply(wire)).data?.[0]);
+    expect(pid).toBeGreaterThan(0);
+    trial.gates.takeEvents();
+
+    wire.send(buildQuery(LOCK_FIRST));
+    const firstReply = reply(wire);
+    const cancel = await Promise.race([
+      requested,
+      firstReply.then(() => { throw new Error("the waiting unit ended before the cancel request"); }),
+    ]);
+    await holder.query("COMMIT");
+    expect(await firstReply).toEqual({ types: "TDCZ", codes: [], data: ["1"] });
+    return { pid, cancel };
+  }
+
+  // Catches: loss of a sent cancel reply changes a completed unit's db.done result to 08006
+  test("keeps the unit's result when its held interrupt rejects after ReadyForQuery", async () => {
+    const trial = await host.trial();
+    const relay = await holdCancel(trial);
+    const wire = await Wire.connect(Number(new URL(trial.url).port));
+    try {
+      const { cancel } = await completedWithCancelHeld(trial, wire, relay.requested);
+      cancel.drop();
+      expect((await trial.gates.settle()).pendingIo.join(" ")).toContain("outcome unknown");
+      expect(trial.gates.takeEvents().filter(({ name }) => name === "db.done")).toEqual([
+        { name: "db.done", data: { conn: "c1", label: "c1: SELECT accounts FOR UPDATE", sql: LOCK_FIRST } },
+      ]);
+    } finally {
+      wire.destroy();
+      await trial.close().finally(() => relay.close());
+    }
+  }, 15_000);
+
+  // Catches: a client that leaves during an interrupt bypasses its cancel barrier or leaves a backend
+  test("holds a disconnect during awaiting-interrupt until the cancel returns", async () => {
+    const trial = await host.trial();
+    const relay = await holdCancel(trial);
+    const wire = await Wire.connect(Number(new URL(trial.url).port));
+    try {
+      const { pid, cancel } = await completedWithCancelHeld(trial, wire, relay.requested);
+      wire.destroy();
+      const present = async () => (await trial.query(`SELECT pid FROM pg_stat_activity WHERE pid = ${pid}`)).rows;
+      expect(await present()).toEqual([[String(pid)]]);
+      const settled = trial.gates.settle();
+      cancel.send();
+      expect(await settled).toMatchObject({ settled: true, pendingIo: [] });
+      expect(await present()).toEqual([]);
+      expect(trial.gates.takeEvents().filter(({ name }) => name === "db.done")).toEqual([
+        { name: "db.done", data: { conn: "c1", label: "c1: SELECT accounts FOR UPDATE", sql: LOCK_FIRST } },
+      ]);
+    } finally {
+      wire.destroy();
+      await trial.close().finally(() => relay.close());
+    }
+  }, 15_000);
+
+  // Catches: trial abort waits for the monitor deadline of a cancel that got no answer
+  test("aborts without waiting for a long monitor deadline", async () => {
+    const trial = await host.trial({ gates: { ioDeadlineMs: 30_000 } });
+    const relay = await holdCancel(trial);
+    const wire = await Wire.connect(Number(new URL(trial.url).port));
+    try {
+      await completedWithCancelHeld(trial, wire, relay.requested);
+      const abort = trial.abort();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const ended = await Promise.race([
+          abort.then(() => true),
+          new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(false), 3_000); }),
+        ]);
+        expect(ended).toBe(true);
+      } finally {
+        clearTimeout(timer);
+        (await relay.requested).drop();
+        await abort;
+      }
+    } finally {
+      wire.destroy();
+      await trial.close().finally(() => relay.close());
+    }
+  }, 15_000);
+
 });
