@@ -329,6 +329,15 @@ export class DbGatesCore implements HostScheduler {
   }
 
   /**
+   * A database backend ended, so the server freed its locks. As after a completion, no earlier lock
+   * wait observation holds: the probes run again before the next choice.
+   */
+  locksReleased(): void {
+    this.completionGen++;
+    this.bump();
+  }
+
+  /**
    * Starts a step's state: connection ids number from 1 again and a previous step's wait edges
    * are forgotten. A step has several beginnings (its act, then its turn), and they share the
    * ids of every statement the step parked, so only this resets them.

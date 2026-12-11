@@ -262,6 +262,8 @@ class RelayConnection {
       this.tracked = undefined;
     }
     upstream?.destroy();
+    // This backend's locks are free, or soon will be. It need not have had a statement in flight.
+    if (phase.kind === "relay" && phase.gated !== undefined) this.binding.gates?.locksReleased();
     this.exited?.();
     this.gone();
   }

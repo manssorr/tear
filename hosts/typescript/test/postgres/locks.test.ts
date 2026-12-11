@@ -43,6 +43,18 @@ async function untilLockWaits(trial: PostgresTrial, count: number): Promise<void
   expect(waits).toBe(String(count));
 }
 
+/** Waits until what a paused trial reports as pending, which includes parked statements, fits. */
+async function untilPending(trial: PostgresTrial, fits: (pending: readonly string[]) => boolean): Promise<void> {
+  const deadline = performance.now() + 2_000;
+  let pending: readonly string[];
+  do {
+    pending = (await trial.gates.settle()).pendingIo;
+    if (fits(pending)) return;
+    await Bun.sleep(5);
+  } while (performance.now() < deadline);
+  throw new Error("pending: " + pending.join(", "));
+}
+
 function brief(events: DbGateEvent[]): string[] {
   return events.map(({ name, data }) => `${name} ${data.label}${data.error === undefined ? "" : ` ${data.error}`}`);
 }
@@ -76,6 +88,48 @@ describePostgres("lock waits in a PostgreSQL trial (requires TEAR_POSTGRES)", ()
     expect(ended).toBe(false);
     return { holder, waiter, waiting };
   }
+
+  /**
+   * c2's autocommit UPDATE waits on the row that c1 holds, and the gates saw the wait. The gates
+   * pause with c3's read of that row parked, so that a test can end c1's backend before the read.
+   */
+  async function parkedReadBehindWait(gates: { quietWindowMs: number; pollMs: number }) {
+    const trial = await host.trial({ gates: { onStuck: "fail", ...gates } });
+    trial.gates.begin({ strategy: "random", seed: 23n });
+    const holder = await open(trial.url);
+    const writer = await open(trial.url);
+    const reader = await open(trial.url);
+    const backend = async (client: Client): Promise<number> =>
+      Number((await client.query("SELECT pg_backend_pid() AS pid")).rows[0].pid);
+    const holderPid = await backend(holder);
+    const writerPid = await backend(writer);
+    await holder.query("BEGIN");
+    await holder.query(LOCK_ROW);
+    const update = writer.query(ADD_ONE);
+    void update.catch(() => {});
+    await untilLockWaits(trial, 1);
+    await trial.gates.settle();
+    trial.gates.pause();
+    expect(brief(trial.gates.takeEvents())).toContain("db.wait c2: UPDATE accounts");
+    const read = reader.query("SELECT balance FROM accounts WHERE id = 1");
+    void read.catch(() => {});
+    await untilPending(trial, (pending) => pending.includes("c3: SELECT accounts"));
+    return { trial, holder, holderPid, writerPid, update, read };
+  }
+
+  /** Lets stopped backends of this test's own server run again, also those that have ended. */
+  function resume(...pids: number[]): void {
+    for (const pid of pids) {
+      try {
+        process.kill(pid, "SIGCONT");
+      } catch {
+        // The backend has ended.
+      }
+    }
+  }
+
+  /** The read comes after the UPDATE that got the lock, however the holder's backend ended. */
+  const READ_AFTER_WRITE = ["db.done c2: UPDATE accounts", "db.release c3: SELECT accounts", "db.done c3: SELECT accounts"];
 
   beforeAll(() => {
     host = postgresServer({ setup: migrate, gates: { ioDeadlineMs: IO_DEADLINE_MS } });
@@ -255,6 +309,68 @@ describePostgres("lock waits in a PostgreSQL trial (requires TEAR_POSTGRES)", ()
       }
     }
   }, 15_000);
+
+  // Catches: a backend's exit leaves the last lock snapshot in use, so the gates release a read
+  // beside a statement that they still see waiting, in a replay that has another exit time
+  test("gives one event order and one read for an early and a delayed backend exit", async () => {
+    const run = async (exit: "early" | "delayed") => {
+      const { trial, holder, holderPid, writerPid, update, read } = await parkedReadBehindWait({
+        quietWindowMs: 0,
+        pollMs: 300,
+      });
+      try {
+        // Delayed: the holder's backend exits only after the gates read the waits. The writer gets
+        // the lock but stays stopped, so that its answer cannot tell the gates first.
+        if (exit === "delayed") for (const pid of [holderPid, writerPid]) process.kill(pid, "SIGSTOP");
+        await holder.end();
+        if (exit === "early") {
+          await update;
+          await untilPending(trial, (pending) => !pending.includes("c1: disconnect"));
+        } else {
+          await untilPending(trial, (pending) => pending.includes("c1: disconnect"));
+        }
+        trial.gates.resume();
+        const settled = trial.gates.settle();
+        if (exit === "delayed") {
+          await Bun.sleep(50);
+          resume(holderPid);
+          await Bun.sleep(100);
+          resume(writerPid);
+        }
+        const rows = (await read).rows;
+        await settled;
+        return { rows, events: brief(trial.gates.takeEvents()) };
+      } finally {
+        resume(holderPid, writerPid);
+        await Promise.all(clients.splice(0).map((client) => client.end().catch(() => {})));
+      }
+    };
+
+    const expected = { rows: [{ balance: 101 }], events: READ_AFTER_WRITE };
+    expect(await run("early")).toEqual(expected);
+    expect(await run("delayed")).toEqual(expected);
+  }, 20_000);
+
+  // Catches: only a client that left makes the lock view stale, not a backend the server ended
+  test("reads the waits again after the server ends the holder's backend", async () => {
+    // The window holds the parked read until after the backend ended, and the next timed poll is
+    // later than the window: only a stale view makes the gates read the waits again in between.
+    const { trial, holderPid, writerPid, read } = await parkedReadBehindWait({ quietWindowMs: 300, pollMs: 1_000 });
+    try {
+      process.kill(writerPid, "SIGSTOP");
+      trial.gates.resume();
+      const settled = trial.gates.settle();
+      await Bun.sleep(50);
+      await trial.query(`SELECT pg_terminate_backend(${holderPid})`);
+      await Bun.sleep(500);
+      resume(writerPid);
+      expect((await read).rows).toEqual([{ balance: 101 }]);
+      await settled;
+      expect(brief(trial.gates.takeEvents())).toEqual(READ_AFTER_WRITE);
+    } finally {
+      resume(writerPid);
+    }
+  }, 20_000);
 });
 
 /** Stands in front of the owned server's socket and never passes a cancel on. */

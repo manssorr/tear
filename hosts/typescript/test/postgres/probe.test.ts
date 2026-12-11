@@ -420,10 +420,11 @@ describePostgres("PostgreSQL lock probe against an owned server (requires TEAR_P
   });
 
   // Catches: close() that leaves the monitor open, so the host process cannot exit
-  test("close ends the monitor after the operation in flight, and opens no other", async () => {
-    const pending = probe.snapshot();
+  test("close ends the monitor, refuses a snapshot that has not run, and opens no other", async () => {
+    await probe.snapshot();
+    const pending = failureOf(probe.snapshot());
     probe.close();
-    expect((await pending).waiting.size).toBe(0);
+    expect(String(await pending)).toContain("closed");
     await untilNoMonitor();
 
     await expect(probe.snapshot()).rejects.toThrow("closed");
@@ -641,6 +642,25 @@ describe("the lock probe's monitor against a server that stops answering", () =>
         probe.close();
         expect(await snapshot).toBe("scopedLockProbe: the probe is closed");
         await until(() => server.ends() === 1);
+      } finally {
+        probe.close();
+        server.close();
+      }
+    });
+
+    // Catches: a snapshot queued before close() that opens a monitor after it
+    test(`opens no monitor after close for a queued snapshot, stalled at the ${stallsAt}`, async () => {
+      const server = await stalledServer(stallsAt);
+      const probe = scopedLockProbe({ socketPath: server.socketPath, user: "tear_admin", ioDeadlineMs: 60_000 });
+      try {
+        const first = outcome(probe.snapshot());
+        const queued = outcome(probe.snapshot());
+        await until(() => server.connections() === 1);
+        await Bun.sleep(20);
+        probe.close();
+        expect(await first).toBe("scopedLockProbe: the probe is closed");
+        expect(await queued).toBe("scopedLockProbe: the probe is closed");
+        expect(server.connections()).toBe(1);
       } finally {
         probe.close();
         server.close();

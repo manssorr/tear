@@ -130,6 +130,8 @@ class ScopedProbe implements ScopedLockProbe {
 
   snapshot(): Promise<LockSnapshot> {
     return this.operation(() => {
+      // close() may have come while this one waited its turn: it must not open a monitor then.
+      if (this.tail === undefined) throw new Error(CLOSED);
       const reading = (this.reading = new AbortController());
       return this.bounded(reading, "give a snapshot", async (signal) => {
         const monitor = await this.open(signal);
