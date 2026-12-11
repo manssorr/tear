@@ -1,0 +1,338 @@
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { connectPostgres, PostgresServerError, type PostgresClient } from "../../src/db/postgres/client.ts";
+import { scopedLockProbe, trackedWaits, type ScopedLockProbe } from "../../src/db/postgres/probe.ts";
+import { PostgresServer, type PostgresServerTarget } from "../../src/db/postgres/server.ts";
+
+const POSTGRES = process.env["TEAR_POSTGRES"];
+const describePostgres = POSTGRES ? describe : describe.skip;
+
+const LOCK_ROW = "SELECT v FROM probe_rows WHERE id = 1 FOR UPDATE";
+
+describe("the lock probe's row filter", () => {
+  // Catches: a wait that is being released reported as waiting
+  test("counts a tracked row only with a nonempty blocker list, and an edge only between tracked ids", () => {
+    const snapshot = trackedWaits(
+      [
+        ["11", "{}"],
+        ["12", "{99}"],
+        ["13", "{11,12,12}"],
+        ["50", "{11}"],
+      ],
+      new Set(["11", "12", "13"]),
+    );
+    expect([...snapshot.waiting]).toEqual(["12", "13"]);
+    expect(snapshot.edges).toEqual([
+      ["13", "11"],
+      ["13", "12"],
+    ]);
+  });
+});
+
+describePostgres("PostgreSQL lock probe against an owned server (requires TEAR_POSTGRES)", () => {
+  let root: string;
+  let server: PostgresServer;
+  let target: PostgresServerTarget;
+  /** Reads the server on the test's side. It stays in the monitor's database, postgres. */
+  let control: PostgresClient;
+  let probe: ScopedLockProbe;
+  const sessions: PostgresClient[] = [];
+
+  interface Session {
+    readonly client: PostgresClient;
+    readonly pid: string;
+  }
+
+  function connect(database: string): Promise<PostgresClient> {
+    return connectPostgres({ socketPath: target.socketPath, user: target.user, database });
+  }
+
+  /** Client backends in the database postgres, other than the control one: the probe's monitors. */
+  const MONITORS = "FROM pg_stat_activity WHERE datname = 'postgres' AND pid <> pg_backend_pid()";
+
+  async function monitorCount(): Promise<number> {
+    return (await rows("SELECT pid " + MONITORS)).length;
+  }
+
+  async function untilNoMonitor(): Promise<void> {
+    const deadline = performance.now() + 5_000;
+    while ((await monitorCount()) > 0) {
+      if (performance.now() > deadline) throw new Error("a monitor connection stayed open");
+      await Bun.sleep(5);
+    }
+  }
+
+  async function session(): Promise<Session> {
+    const client = await connect("probe");
+    sessions.push(client);
+    const [result] = await client.query("SELECT pg_backend_pid()");
+    return { client, pid: result!.rows[0]![0]! };
+  }
+
+  async function rows(sql: string): Promise<(string | null)[][]> {
+    const [result] = await control.query(sql);
+    return result!.rows;
+  }
+
+  /** Waits until the server itself shows the backend blocked, so one snapshot must see it. */
+  async function untilBlocked(pid: string): Promise<void> {
+    const deadline = performance.now() + 5_000;
+    const sql =
+      "SELECT 1 FROM pg_stat_activity WHERE pid = " + pid +
+      " AND wait_event_type = 'Lock' AND cardinality(pg_blocking_pids(pid)) > 0";
+    while ((await rows(sql)).length === 0) {
+      if (performance.now() > deadline) throw new Error("backend " + pid + " never waited on a lock");
+      await Bun.sleep(2);
+    }
+  }
+
+  /** Edges as sorted "waiter>blocker" text: the server gives rows in no fixed order. */
+  function sortedEdges(edges: ReadonlyArray<readonly [string, string]>): string[] {
+    return edges.map(([waiter, blocker]) => waiter + ">" + blocker).sort();
+  }
+
+  /** The error a statement ended with, or null when it succeeded. */
+  function failureOf(promise: Promise<unknown>): Promise<unknown> {
+    return promise.then(
+      () => null,
+      (error: unknown) => error,
+    );
+  }
+
+  /**
+   * Waits for a cancelled statement to end while its lock is still held. After the limit it returns,
+   * so that a statement no cancel reached ends at the holder's COMMIT and the test fails, not hangs.
+   */
+  function within(ended: Promise<unknown>): Promise<unknown> {
+    return Promise.race([ended, Bun.sleep(2_000)]);
+  }
+
+  beforeAll(async () => {
+    root = mkdtempSync("/tmp/tear-pg17-");
+    server = new PostgresServer({ root });
+    target = await server.start();
+    control = await connect("postgres");
+    await control.query("CREATE DATABASE probe");
+    const setup = await connect("probe");
+    try {
+      await setup.query(
+        "CREATE TABLE probe_rows (id int PRIMARY KEY, v int NOT NULL); INSERT INTO probe_rows VALUES (1, 0);" +
+          " CREATE TABLE probe_table (id int)",
+      );
+    } finally {
+      await setup.close();
+    }
+  });
+
+  afterAll(async () => {
+    try {
+      await control?.close();
+      await server?.stop();
+      if (target !== undefined) expect(() => process.kill(target.pid, 0)).toThrow();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  beforeEach(() => {
+    probe = scopedLockProbe({ socketPath: target.socketPath, user: target.user });
+  });
+
+  afterEach(async () => {
+    probe.close();
+    // A failed test can leave a statement waiting: Terminate does not end one.
+    await control.query("SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE datname = 'probe'");
+    await Promise.all(sessions.splice(0).map((client) => client.close()));
+    await untilNoMonitor();
+  });
+
+  // Catches: a probe that sees no wait, or loses the edge to the holder
+  test("reports a row wait between two tracked sessions with its edge", async () => {
+    const holder = await session();
+    const waiter = await session();
+    await probe.track(holder.pid);
+    await probe.track(waiter.pid);
+    await holder.client.query("BEGIN; " + LOCK_ROW);
+    const blocked = failureOf(waiter.client.query(LOCK_ROW));
+    await untilBlocked(waiter.pid);
+
+    const snapshot = await probe.snapshot();
+    expect([...snapshot.waiting]).toEqual([waiter.pid]);
+    expect(snapshot.edges).toEqual([[waiter.pid, holder.pid]]);
+
+    await holder.client.query("COMMIT");
+    expect(await blocked).toBeNull();
+  });
+
+  // Catches: probe reports sessions it does not own
+  test("gives an empty snapshot for a wait between sessions it does not track", async () => {
+    const holder = await session();
+    const waiter = await session();
+    const tracked = await session();
+    await probe.track(tracked.pid);
+    await holder.client.query("BEGIN; " + LOCK_ROW);
+    const blocked = failureOf(waiter.client.query(LOCK_ROW));
+    await untilBlocked(waiter.pid);
+
+    const snapshot = await probe.snapshot();
+    expect([...snapshot.waiting]).toEqual([]);
+    expect(snapshot.edges).toEqual([]);
+
+    await holder.client.query("COMMIT");
+    expect(await blocked).toBeNull();
+  });
+
+  // Catches: an edge to a session the probe does not own
+  test("reports a tracked waiter behind an untracked holder with no edge", async () => {
+    const holder = await session();
+    const waiter = await session();
+    await probe.track(waiter.pid);
+    await holder.client.query("BEGIN; " + LOCK_ROW);
+    const blocked = failureOf(waiter.client.query(LOCK_ROW));
+    await untilBlocked(waiter.pid);
+
+    const snapshot = await probe.snapshot();
+    expect([...snapshot.waiting]).toEqual([waiter.pid]);
+    expect(snapshot.edges).toEqual([]);
+
+    await holder.client.query("COMMIT");
+    expect(await blocked).toBeNull();
+  });
+
+  // Catches: a probe that reads row locks only
+  test("reports an advisory wait and a table lock wait with their edges", async () => {
+    const [advisoryHolder, advisoryWaiter] = [await session(), await session()];
+    const [tableHolder, reader] = [await session(), await session()];
+    for (const { pid } of [advisoryHolder, advisoryWaiter, tableHolder, reader]) await probe.track(pid);
+    await advisoryHolder.client.query("BEGIN; SELECT pg_advisory_xact_lock(7)");
+    await tableHolder.client.query("BEGIN; LOCK TABLE probe_table IN ACCESS EXCLUSIVE MODE");
+    const advisory = failureOf(advisoryWaiter.client.query("SELECT pg_advisory_xact_lock(7)"));
+    const read = failureOf(reader.client.query("SELECT id FROM probe_table"));
+    await untilBlocked(advisoryWaiter.pid);
+    await untilBlocked(reader.pid);
+
+    const snapshot = await probe.snapshot();
+    expect([...snapshot.waiting].sort()).toEqual([advisoryWaiter.pid, reader.pid].sort());
+    expect(sortedEdges(snapshot.edges)).toEqual(
+      [advisoryWaiter.pid + ">" + advisoryHolder.pid, reader.pid + ">" + tableHolder.pid].sort(),
+    );
+
+    await advisoryHolder.client.query("COMMIT");
+    await tableHolder.client.query("COMMIT");
+    expect(await advisory).toBeNull();
+    expect(await read).toBeNull();
+  });
+
+  // Catches: only the first blocker of a row is reported, so a queue of waiters loses its edges
+  test("reports each of three waiters on one row, with the edges of the queue", async () => {
+    const holder = await session();
+    const waiters = [await session(), await session(), await session()] as const;
+    const [first, second, third] = waiters;
+    for (const { pid } of [holder, ...waiters]) await probe.track(pid);
+    await holder.client.query("BEGIN; " + LOCK_ROW);
+    const blocked: Promise<unknown>[] = [];
+    for (const waiter of waiters) {
+      blocked.push(failureOf(waiter.client.query("UPDATE probe_rows SET v = v + 1 WHERE id = 1")));
+      await untilBlocked(waiter.pid);
+    }
+
+    const snapshot = await probe.snapshot();
+    expect([...snapshot.waiting].sort()).toEqual(waiters.map(({ pid }) => pid).sort());
+    // Fact P3: the first waits for the holder's transaction, the later ones for the waiters before them.
+    expect(sortedEdges(snapshot.edges)).toEqual(
+      [
+        first.pid + ">" + holder.pid,
+        second.pid + ">" + first.pid,
+        third.pid + ">" + first.pid,
+        third.pid + ">" + second.pid,
+      ].sort(),
+    );
+
+    await holder.client.query("COMMIT");
+    expect(await Promise.all(blocked)).toEqual([null, null, null]);
+  });
+
+  // Catches: an interrupt that cancels nothing
+  test("interrupt ends a waiting statement with 57014", async () => {
+    const holder = await session();
+    const waiter = await session();
+    await probe.track(holder.pid);
+    await probe.track(waiter.pid);
+    await holder.client.query("BEGIN; " + LOCK_ROW);
+    const blocked = failureOf(waiter.client.query(LOCK_ROW));
+    await untilBlocked(waiter.pid);
+
+    await probe.interrupt(waiter.pid);
+    await within(blocked);
+    await holder.client.query("COMMIT");
+    const error = await blocked;
+    expect(error).toBeInstanceOf(PostgresServerError);
+    expect((error as PostgresServerError).code).toBe("57014");
+    expect((await probe.snapshot()).waiting.size).toBe(0);
+  });
+
+  // Catches: an interrupt that cancels a backend the probe does not own
+  test("refuses to interrupt an id it does not track, and refuses to track a non-number", async () => {
+    const holder = await session();
+    const waiter = await session();
+    await holder.client.query("BEGIN; " + LOCK_ROW);
+    const blocked = failureOf(waiter.client.query(LOCK_ROW));
+    await untilBlocked(waiter.pid);
+
+    await expect(probe.interrupt(waiter.pid)).rejects.toThrow("does not track");
+    await expect(probe.interrupt("abc")).rejects.toThrow("does not track");
+    await expect(probe.track("abc")).rejects.toThrow("not a backend id");
+    await expect(probe.track(waiter.pid + ") OR (true")).rejects.toThrow("not a backend id");
+    // A cancel that was sent has time to arrive.
+    await Bun.sleep(100);
+
+    await holder.client.query("COMMIT");
+    expect(await blocked).toBeNull();
+  });
+
+  // Catches: a dead monitor connection that stays, so every later snapshot fails
+  test("opens the monitor again after the server ended it", async () => {
+    await probe.snapshot();
+    expect(await rows("SELECT pg_terminate_backend(pid, 5000) " + MONITORS)).toEqual([["t"]]);
+
+    expect((await probe.snapshot()).waiting.size).toBe(0);
+    expect(await monitorCount()).toBe(1);
+  });
+
+  // Catches: operations that run side by side, so each one opens its own monitor connection
+  test("runs ten snapshots and two interrupts at once on one monitor", async () => {
+    const holder = await session();
+    const waiters = [await session(), await session()];
+    for (const { pid } of [holder, ...waiters]) await probe.track(pid);
+    await holder.client.query("BEGIN; " + LOCK_ROW);
+    const blocked: Promise<unknown>[] = [];
+    for (const waiter of waiters) {
+      blocked.push(failureOf(waiter.client.query(LOCK_ROW)));
+      await untilBlocked(waiter.pid);
+    }
+
+    await Promise.all([
+      ...Array.from({ length: 10 }, () => probe.snapshot()),
+      ...waiters.map(({ pid }) => probe.interrupt(pid)),
+    ]);
+    expect(await monitorCount()).toBe(1);
+
+    await within(Promise.all(blocked));
+    await holder.client.query("COMMIT");
+    expect((await Promise.all(blocked)).map((error) => (error as PostgresServerError | null)?.code)).toEqual([
+      "57014",
+      "57014",
+    ]);
+  });
+
+  // Catches: close() that leaves the monitor open, so the host process cannot exit
+  test("close ends the monitor after the operation in flight, and opens no other", async () => {
+    const pending = probe.snapshot();
+    probe.close();
+    expect((await pending).waiting.size).toBe(0);
+    await untilNoMonitor();
+
+    await expect(probe.snapshot()).rejects.toThrow("closed");
+    expect(await monitorCount()).toBe(0);
+  });
+});
