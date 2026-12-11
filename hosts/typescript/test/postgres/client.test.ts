@@ -188,14 +188,18 @@ describePostgres("PostgreSQL client against an owned server (requires TEAR_POSTG
 describe("PostgreSQL client against a stand-in peer", () => {
   async function withPeer(
     reply: Buffer | undefined,
-    check: (socketPath: string, received: Buffer[]) => Promise<void>,
+    check: (socketPath: string, received: Buffer[], opened: () => number) => Promise<void>,
   ): Promise<void> {
     const received: Buffer[] = [];
+    let opened = 0;
     const directory = mkdtempSync("/tmp/tear-pg15-peer-");
     const socketPath = path.join(directory, "sock");
     const peer = Bun.listen({
       unix: socketPath,
       socket: {
+        open() {
+          opened += 1;
+        },
         data(socket, bytes) {
           received.push(Buffer.from(bytes));
           if (reply !== undefined) socket.write(reply);
@@ -203,7 +207,7 @@ describe("PostgreSQL client against a stand-in peer", () => {
       },
     });
     try {
-      await check(socketPath, received);
+      await check(socketPath, received, () => opened);
     } finally {
       peer.stop(true);
       rmSync(directory, { recursive: true, force: true });
@@ -211,6 +215,22 @@ describe("PostgreSQL client against a stand-in peer", () => {
   }
 
   const options = { user: "u", database: "d" };
+
+  // Catches: a startup packet that cannot be built leaves an open socket behind
+  test.each([
+    ["a NUL byte in the user", { user: "a\0b", database: "d" }, /NUL/],
+    ["a NUL byte in the database", { user: "u", database: "a\0b" }, /NUL/],
+    ["a user too long for a startup packet", { user: "u".repeat(10_000), database: "d" }, /startup packet length/],
+  ])("opens no connection for %s", async (_, input, message) => {
+    const ready = Buffer.concat([buildAuthenticationOk(), buildReadyForQuery("I")]);
+    await withPeer(ready, async (socketPath, _received, opened) => {
+      await expect(connectPostgres({ ...input, socketPath })).rejects.toThrow(message);
+      // The peer accepts in order: once this later client is ready, an earlier one would be counted.
+      const later = await connectPostgres({ ...options, socketPath });
+      await later.close();
+      expect(opened()).toBe(1);
+    });
+  });
 
   // Catches: close drops the socket without Terminate
   test("sends Terminate on close", async () => {

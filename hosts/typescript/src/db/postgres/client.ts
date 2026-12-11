@@ -160,10 +160,11 @@ class Connection {
 }
 
 export async function connectPostgres(options: PostgresConnectOptions): Promise<PostgresClient> {
+  // Invalid input throws here, before there is a socket or a listener to leave behind.
+  const startup = buildStartupMessage([["user", options.user], ["database", options.database]]);
   const connection = new Connection(options.socketPath);
   const abort = () => connection.die("connect was aborted", options.signal?.reason);
   options.signal?.addEventListener("abort", abort);
-  const startup = buildStartupMessage([["user", options.user], ["database", options.database]]);
   try {
     const handshake = connection.exchange(startup, (type, body) => {
       if (type === "R" && readAuthentication(body) !== 0) {
