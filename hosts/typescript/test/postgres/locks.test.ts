@@ -246,9 +246,10 @@ describePostgres("lock waits in a PostgreSQL trial (requires TEAR_POSTGRES)", ()
     await untilLockWaits(trial, 2);
 
     const began = performance.now();
-    // A transaction end makes the gates observe each wait again, as new.
-    for (let i = 0; i < 20; i++) await other.query("COMMIT");
-    expect(performance.now() - began).toBeLessThan(700);
+    // A transaction end makes the gates observe each wait again, as new. With 40
+    // releases the wrong 50 ms default costs 2 s even before I/O and scheduling.
+    for (let i = 0; i < 40; i++) await other.query("COMMIT");
+    expect(performance.now() - began).toBeLessThan(1_500);
     await holder.query("COMMIT");
     await Promise.all(waiting);
   }, 15_000);
@@ -431,8 +432,12 @@ describePostgres("a lock timeout whose cancel gets no reply (requires TEAR_POSTG
       ]);
     } finally {
       await Promise.all(clients.map((client) => client.end().catch(() => {})));
-      relay?.close();
-      await host.close();
+      try {
+        // The host still needs the relay to confirm the retired backend's exit.
+        await host.close();
+      } finally {
+        relay?.close();
+      }
     }
   }, 30_000);
 });

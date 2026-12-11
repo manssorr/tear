@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import {
   PostgresServer,
@@ -233,6 +233,37 @@ describePostgres("owned PostgreSQL server (requires TEAR_POSTGRES)", () => {
     if (existsSync(file)) return JSON.parse(readFileSync(file, "utf8")) as PostgresServerTarget;
   }
 
+  // Catches: a stale-initdb sweep leaves old files, or removes a run still in use
+  test("sweeps abandoned runs but keeps open runs and paths outside its root", async () => {
+    const privateRoot = path.join(root, "tear-pg-" + process.getuid!());
+    mkdirSync(privateRoot, { mode: 0o700 });
+    const abandoned = path.join(privateRoot, "run-abandoned");
+    const open = path.join(privateRoot, "run-open");
+    const livePid = path.join(privateRoot, "run-live");
+    const outside = path.join(root, "outside");
+    for (const dir of [abandoned, open, livePid, outside]) mkdirSync(path.join(dir, "data"), { recursive: true });
+    const linked = path.join(privateRoot, "run-link");
+    symlinkSync(outside, linked);
+    const holder = Bun.spawn([process.execPath, "-e", "console.log('ready'); setInterval(() => {}, 1_000)"], {
+      cwd: open,
+      stdout: "pipe",
+      stderr: "inherit",
+    });
+    try {
+      const line = await holder.stdout.getReader().read();
+      expect(new TextDecoder().decode(line.value)).toBe("ready\n");
+      writeFileSync(path.join(livePid, "data", "postmaster.pid"), String(holder.pid) + "\n");
+      const server = makeServer();
+      await start(server);
+      expect(existsSync(abandoned)).toBe(false);
+      for (const dir of [open, livePid, linked, outside]) expect(existsSync(dir)).toBe(true);
+    } finally {
+      holder.kill("SIGTERM");
+      await holder.exited;
+      for (const dir of [abandoned, open, livePid, linked, outside]) rmSync(dir, { recursive: true, force: true });
+    }
+  }, 15_000);
+
   // Catches: process.exit leaves the owned postmaster and its run directory behind
   test("cleans up the postmaster when the host calls process.exit", async () => {
     await withHost("process.exit(0);", async (host, file, stderr) => {
@@ -351,12 +382,12 @@ describePostgres("owned PostgreSQL server (requires TEAR_POSTGRES)", () => {
     });
   }, 15_000);
 
-  // Catches: cleanup re-raises a signal that the host already handles
-  test("delivers SIGTERM to the host's own listener once", async () => {
+  // Catches: cleanup re-raises SIGTERM after the host's earlier once listener removes itself
+  test("lets a once SIGTERM listener registered before tear finish its cleanup", async () => {
     const count = path.join(root, "sigterm-count");
-    const script = [
+    const beforeStart = [
       "let received = 0;",
-      "process.on('SIGTERM', () => {",
+      "process.once('SIGTERM', () => {",
       "  received += 1;",
       "  if (received !== 1) return;",
       "  setTimeout(() => {",
@@ -366,7 +397,7 @@ describePostgres("owned PostgreSQL server (requires TEAR_POSTGRES)", () => {
       "});",
       "setInterval(() => {}, 1_000);",
     ].join("\n");
-    await withHost(script, async (host, file, stderr) => {
+    await withHost("", async (host, file, stderr) => {
       await waitUntil(() => existsSync(file), "Fixture host did not start PostgreSQL");
       host.kill("SIGTERM");
       const code = await host.exited;
@@ -375,7 +406,7 @@ describePostgres("owned PostgreSQL server (requires TEAR_POSTGRES)", () => {
       const target = readTarget(file)!;
       expect(alive(target.pid)).toBe(false);
       expect(existsSync(target.directory)).toBe(false);
-    }, { binary: standInPostgres() });
+    }, { binary: standInPostgres(), beforeStart });
   }, 15_000);
 
   // Catches: SIGHUP to the host's process group leaves PostgreSQL and its files behind
@@ -491,8 +522,7 @@ describePostgres("owned PostgreSQL server (requires TEAR_POSTGRES)", () => {
           writeFileSync(finishVersion, "");
           writeFileSync(finishPostmaster, "");
         }
-        await host.exited;
-        expect(host.signalCode).toBe("SIGTERM");
+        expect(await host.exited).toBe(0);
         if (versionPending) {
           expect(readFileSync(lateError, "utf8")).toContain("interrupted by a host signal");
           expect(existsSync(path.join(root, "late"))).toBe(false);

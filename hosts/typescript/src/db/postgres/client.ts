@@ -11,6 +11,7 @@ import {
   buildStartupMessage,
   buildTerminate,
   readAuthentication,
+  readBackendKeyData,
   readCommandComplete,
   readDataRow,
   readErrorResponse,
@@ -60,10 +61,14 @@ export interface PostgresResult {
  * so bytes that another encoding shares with valid UTF-8 pass unseen.
  */
 export interface PostgresClient {
+  /** The backend PostgreSQL named in its startup reply. */
+  readonly backendPid: number | undefined;
   /** One result for each statement in the text. Calls run one at a time, in call order. */
   query(sql: string): Promise<PostgresResult[]>;
   /** Sends Terminate. It does not wait for a running statement, which the server still finishes. */
   close(): Promise<void>;
+  /** Drops the socket when the host will terminate this backend itself. */
+  destroy(): void;
 }
 
 /** An unpaired surrogate has no UTF-8 form: the wire would carry U+FFFD in its place. */
@@ -194,11 +199,13 @@ export async function connectPostgres(options: PostgresConnectOptions): Promise<
   const connection = new Connection(options.socketPath);
   const abort = () => connection.die("connect was aborted", options.signal?.reason);
   options.signal?.addEventListener("abort", abort);
+  let backendPid: number | undefined;
   try {
     const handshake = connection.exchange(startup, (type, body) => {
       if (type === "R" && readAuthentication(body) !== 0) {
         connection.die("the server asked for a password; this client uses trust authentication only");
       }
+      if (type === "K") backendPid = readBackendKeyData(body).processId;
     });
     if (options.signal?.aborted) abort();
     await handshake;
@@ -234,11 +241,13 @@ export async function connectPostgres(options: PostgresConnectOptions): Promise<
 
   let chain: Promise<unknown> = Promise.resolve();
   return {
+    backendPid,
     query(sql) {
       const result = chain.then(() => run(sql));
       chain = result.catch(() => {});
       return result;
     },
     close: () => connection.close(),
+    destroy: () => connection.die("the connection is closed"),
   };
 }

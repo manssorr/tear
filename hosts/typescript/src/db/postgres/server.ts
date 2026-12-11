@@ -2,13 +2,11 @@ import {
   accessSync,
   appendFileSync,
   chmodSync,
-  closeSync,
   constants,
   existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
-  openSync,
   readFileSync,
   rmSync,
   statSync,
@@ -16,6 +14,8 @@ import {
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { raw } from "../../system/raw.ts";
+import { Postmaster, sweepRuns } from "./postmaster.ts";
 import {
   connectPostgres,
   PostgresServerError,
@@ -78,15 +78,16 @@ const REFUSED_SETTINGS = new Set([
   "config_file",
   "data_directory",
   "hba_file",
+  // Keep shared memory files in the run directory so the guard can remove them.
+  "dynamic_shared_memory_type",
 ]);
 // Ring 3: these deadlines bound host-owned process startup and teardown outside the trial schedule.
 const START_TIMEOUT_MS = 30_000;
 const SETUP_STOP_GRACE_MS = 2_000;
-const STOP_TIMEOUT_MS = 5_000;
 const TEMPLATE_WAIT_MS = 5_000;
 const TEMPLATE_POLL_MS = 20;
-
-type Child = Bun.Subprocess<"ignore", number, number>;
+const RETIRE_TIMEOUT_MS = 2_000;
+const RETIRE_POLL_MS = 20;
 
 interface SetupCommand {
   readonly pgid: number;
@@ -95,7 +96,7 @@ interface SetupCommand {
 
 interface RunningServer {
   readonly target: PostgresServerTarget;
-  readonly child: Child;
+  readonly postmaster: Postmaster;
   readonly unregisterHostRun: () => void;
 }
 
@@ -121,7 +122,7 @@ export class PostgresServer {
     const state = this.lifecycle;
     switch (state.phase) {
       case "running":
-        if (!isRunning(state.server.child)) {
+        if (!state.server.postmaster.running) {
           const log = path.join(state.server.target.directory, "postgres.log");
           throw new Error("PostgreSQL server: postgres exited; see " + log);
         }
@@ -202,10 +203,47 @@ export class PostgresServer {
     await reset;
   }
 
-  private async withAdmin(run: (admin: PostgresClient) => Promise<void>): Promise<void> {
+  /** Ends the trial's backends, including statements that cannot see a closed socket yet. */
+  async retireBackends(pids: readonly number[]): Promise<void> {
+    if (pids.length === 0) return;
+    if (pids.some((pid) => !Number.isSafeInteger(pid) || pid <= 0)) {
+      throw new Error("PostgreSQL server: invalid backend PID");
+    }
+    const backends = "FROM pg_stat_activity WHERE backend_type = 'client backend' " +
+      "AND pid <> pg_backend_pid() AND pid IN (" + pids.join(", ") + ")";
+    const deadline = new AbortController();
+    const timer = raw.setTimeout(() => deadline.abort(
+      new Error("PostgreSQL server: backends " + pids.join(", ") + " did not exit within " + RETIRE_TIMEOUT_MS + " ms"),
+    ), RETIRE_TIMEOUT_MS);
+    try {
+      await this.withAdmin(async (admin) => {
+        const disconnect = () => void admin.close();
+        deadline.signal.addEventListener("abort", disconnect);
+        try {
+          deadline.signal.throwIfAborted();
+          await admin.query("SELECT pg_terminate_backend(pid) " + backends);
+          for (;;) {
+            deadline.signal.throwIfAborted();
+            const [live] = await admin.query("SELECT pid " + backends);
+            if (live!.rows.length === 0) return;
+            await new Promise<void>((resolve) => raw.setTimeout(resolve, RETIRE_POLL_MS));
+          }
+        } finally {
+          deadline.signal.removeEventListener("abort", disconnect);
+        }
+      }, deadline.signal);
+    } catch (error) {
+      deadline.signal.throwIfAborted();
+      throw error;
+    } finally {
+      raw.clearTimeout(timer);
+    }
+  }
+
+  private async withAdmin(run: (admin: PostgresClient) => Promise<void>, signal?: AbortSignal): Promise<void> {
     const state = this.lifecycle;
     if (state.phase !== "running") throw new Error("PostgreSQL server is not running: call start() first");
-    const admin = await connectPostgres({ socketPath: state.server.target.socketPath, user: ADMIN_USER, database: "postgres" });
+    const admin = await connectPostgres({ socketPath: state.server.target.socketPath, user: ADMIN_USER, database: "postgres", signal });
     try {
       await run(admin);
     } finally {
@@ -241,7 +279,7 @@ export class PostgresServer {
 
   private async launch(): Promise<RunningServer> {
     let directory: string | undefined;
-    let child: Child | undefined;
+    let postmaster: Postmaster | undefined;
     let setup: SetupCommand | undefined;
     const trackSetup = (active: SetupCommand | undefined) => {
       setup = active;
@@ -251,7 +289,7 @@ export class PostgresServer {
         setup?.interrupt("interrupted by a host signal");
         return this.stop();
       },
-      () => stopOnExit(child, directory, setup?.pgid),
+      () => stopOnExit(postmaster, directory, setup?.pgid),
     );
     try {
       const configured = this.options.binary ?? process.env["TEAR_POSTGRES"];
@@ -277,7 +315,8 @@ export class PostgresServer {
       const defaultRoot = existsSync("/dev/shm") ? "/dev/shm" : os.tmpdir();
       const root = path.resolve(this.options.root ?? defaultRoot, "tear-pg-" + uid);
       ensurePrivateRoot(root);
-      directory = mkdtempSync(path.join(root, "run-"));
+      sweepRuns(root);
+      directory = mkdtempSync(path.join(root, "run-" + raw.pid + "-"));
       const datadir = path.join(directory, "data");
       const socketPath = path.join(directory, ".s.PGSQL." + SOCKET_PORT);
       const log = path.join(directory, "postgres.log");
@@ -300,6 +339,7 @@ export class PostgresServer {
         ],
         env,
         trackSetup,
+        directory,
       );
       writeFileSync(path.join(datadir, "pg_hba.conf"), "local all all trust\n");
       appendFileSync(path.join(datadir, "postgresql.conf"), `
@@ -313,6 +353,7 @@ autovacuum = off
 jit = off
 max_parallel_workers = 0
 max_parallel_workers_per_gather = 0
+dynamic_shared_memory_type = mmap
 lock_timeout = 0
 statement_timeout = 0
 idle_in_transaction_session_timeout = 0
@@ -323,31 +364,24 @@ max_wal_senders = 0
 deadlock_timeout = '${POSTGRES_DEADLOCK_TIMEOUT_MS}ms'
 `);
 
-      const fd = openSync(log, "w", 0o600);
-      try {
-        // PostgreSQL parses this setting as a list. Quote the whole private directory as one entry.
-        const socketDir = '"' + directory.replaceAll('"', '""') + '"';
-        child = Bun.spawn({
-          cmd: [binary, "-D", datadir, "-c", "unix_socket_directories=" + socketDir, ...(this.options.postgresArgs ?? [])],
-          env,
-          stdin: "ignore",
-          stdout: fd,
-          stderr: fd,
-        });
-      } finally {
-        closeSync(fd);
-      }
-      await waitReady(child, socketPath, log);
-      child.unref(); // The host can finish its script while its server is idle.
+      // PostgreSQL parses this setting as a list. Quote the whole private directory as one entry.
+      const socketDir = '"' + directory.replaceAll('"', '""') + '"';
+      postmaster = new Postmaster(
+        directory,
+        [binary, "-D", datadir, "-c", "unix_socket_directories=" + socketDir, ...(this.options.postgresArgs ?? [])],
+        env,
+      );
+      const pid = await postmaster.pid();
+      await waitReady(postmaster, socketPath, log);
       return {
-        child,
+        postmaster,
         unregisterHostRun,
-        target: { pid: child.pid, directory, socketDir: directory, socketPath, port: SOCKET_PORT, user: ADMIN_USER },
+        target: { pid, directory, socketDir: directory, socketPath, port: SOCKET_PORT, user: ADMIN_USER },
       };
     } catch (error) {
       try {
-        if (child !== undefined) await stopChild(child);
-        if (directory !== undefined) rmSync(directory, { recursive: true, force: true });
+        if (postmaster !== undefined) await postmaster.stop().catch(() => {});
+        else if (directory !== undefined) rmSync(directory, { recursive: true, force: true });
       } finally {
         unregisterHostRun();
       }
@@ -411,10 +445,12 @@ async function runCommand(
   cmd: string[],
   env: Record<string, string>,
   trackSetup: (active: SetupCommand | undefined) => void,
+  cwd?: string,
 ): Promise<string> {
   const child = Bun.spawn({
     cmd,
     env,
+    cwd,
     stdin: "ignore",
     stdout: "pipe",
     stderr: "pipe",
@@ -525,17 +561,13 @@ function ensurePrivateRoot(root: string): void {
   if ((stats.mode & 0o7777) !== 0o700) chmodSync(root, 0o700);
 }
 
-function isRunning(child: Child): boolean {
-  return child.exitCode === null && child.signalCode === null;
-}
-
 /** Ready means that a client completes the startup handshake on the socket. */
-async function waitReady(child: Child, socketPath: string, log: string): Promise<void> {
-  const deadline = performance.now() + START_TIMEOUT_MS;
+async function waitReady(postmaster: Postmaster, socketPath: string, log: string): Promise<void> {
+  const deadline = raw.performanceNow() + START_TIMEOUT_MS;
   let refusal = "";
-  while (isRunning(child) && performance.now() < deadline) {
+  while (postmaster.running && raw.performanceNow() < deadline) {
     try {
-      const signal = AbortSignal.timeout(Math.ceil(deadline - performance.now()));
+      const signal = raw.abortSignalTimeout(Math.max(1, Math.ceil(deadline - raw.performanceNow())));
       const client = await connectPostgres({ socketPath, user: ADMIN_USER, database: "postgres", signal });
       await client.close();
       return;
@@ -543,17 +575,16 @@ async function waitReady(child: Child, socketPath: string, log: string): Promise
       // No socket yet, or the server is still starting.
       refusal = (error as Error).message;
     }
-    await Bun.sleep(20);
+    await new Promise<void>((resolve) => raw.setTimeout(resolve, 20));
   }
-  const reason = isRunning(child) ? "did not become ready" : "exited during startup";
+  const reason = postmaster.running ? "did not become ready" : "exited during startup";
   const output = readFileSync(log, "utf8").slice(-4000);
   throw new Error("PostgreSQL server: postgres " + reason + " (" + refusal + ")\n" + output);
 }
 
 async function shutdown(server: RunningServer): Promise<void> {
   try {
-    await stopChild(server.child);
-    rmSync(server.target.directory, { recursive: true, force: true });
+    await server.postmaster.stop();
   } finally {
     server.unregisterHostRun();
   }
@@ -567,7 +598,7 @@ let handlingHostSignal = false;
 function watchHost(stop: () => Promise<void>, exit: () => void): () => void {
   if (hostRuns.size === 0 && !handlingHostSignal) {
     process.on("exit", onHostExit);
-    for (const signal of HOST_SIGNALS) process.on(signal, onHostSignal);
+    for (const signal of HOST_SIGNALS) process.prependListener(signal, onHostSignal);
   }
   const run = { stop, exit };
   hostRuns.add(run);
@@ -584,6 +615,7 @@ function onHostExit(): void {
 async function onHostSignal(signal: NodeJS.Signals): Promise<void> {
   if (handlingHostSignal) return;
   handlingHostSignal = true;
+  const handledByHost = process.listenerCount(signal) > 1;
   // New servers can register while another server is still starting or stopping.
   while (hostRuns.size > 0) {
     await Promise.allSettled(Array.from(hostRuns, (run) => run.stop()));
@@ -591,7 +623,7 @@ async function onHostSignal(signal: NodeJS.Signals): Promise<void> {
   removeHostHandlers();
   handlingHostSignal = false;
   // If the host handles this signal, it has already received it.
-  if (process.listenerCount(signal) === 0) process.kill(process.pid, signal);
+  if (!handledByHost) raw.kill(raw.pid, signal);
 }
 
 function removeHostHandlers(): void {
@@ -599,49 +631,17 @@ function removeHostHandlers(): void {
   for (const signal of HOST_SIGNALS) process.off(signal, onHostSignal);
 }
 
-// The exit event cannot wait on a promise. Immediate shutdown lets PostgreSQL release its IPC.
-function stopOnExit(child: Child | undefined, directory: string | undefined, setupPgid: number | undefined): void {
+function stopOnExit(postmaster: Postmaster | undefined, directory: string | undefined, setupPgid: number | undefined): void {
   try {
     if (setupPgid !== undefined) {
       signalSetupGroup(setupPgid, "SIGINT");
       // Initdb can still be using the directory. Leave it for the stale-run sweep.
-      return;
+    } else if (postmaster !== undefined) {
+      postmaster.stopOnExit();
+    } else if (directory !== undefined) {
+      rmSync(directory, { recursive: true, force: true });
     }
-    if (directory === undefined) return;
-    const pidFile = path.join(directory, "data", "postmaster.pid");
-    if (child !== undefined && isRunning(child)) {
-      child.kill("SIGQUIT");
-      const deadline = performance.now() + STOP_TIMEOUT_MS;
-      while (existsSync(pidFile) && performance.now() < deadline) Bun.sleepSync(10);
-      if (existsSync(pidFile)) return;
-    }
-    rmSync(directory, { recursive: true, force: true, maxRetries: 3 });
   } catch {
-    // The host is exiting. Leave a directory that may still be in use.
-  }
-}
-
-async function stopChild(child: Child): Promise<void> {
-  child.ref();
-  for (const signal of ["SIGINT", "SIGQUIT"] as const) {
-    if (!isRunning(child)) break;
-    child.kill(signal);
-    if (await waitForExit(child)) return;
-  }
-  if (isRunning(child)) child.kill("SIGKILL");
-  await child.exited;
-}
-
-async function waitForExit(child: Child): Promise<boolean> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([
-      child.exited.then(() => true),
-      new Promise<boolean>((resolve) => {
-        timer = setTimeout(() => resolve(false), STOP_TIMEOUT_MS);
-      }),
-    ]);
-  } finally {
-    clearTimeout(timer);
+    // The pipe will close even when the exit event cannot notify the guard.
   }
 }

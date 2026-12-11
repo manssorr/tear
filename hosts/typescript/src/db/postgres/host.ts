@@ -52,7 +52,7 @@ export interface PostgresHostOptions {
   readonly binary?: string;
   /**
    * Extra `-c name=value` settings for the server. A watched timeout, `deadlock_timeout`, and the
-   * settings for the network, the socket or the configuration files are refused.
+   * settings for the network, socket, shared memory or configuration files are refused.
    */
   readonly postgresArgs?: readonly string[];
 }
@@ -76,7 +76,7 @@ export interface PostgresTrial {
   query(sql: string): Promise<PostgresResult>;
   /** Closes the trial's connections and tears the gates down. */
   close(): Promise<void>;
-  /** Closes the trial's connections, also the one of `query`, and leaves the gates up. Idempotent. */
+  /** Ends the trial connections and probe without waiting for parked statements. Idempotent. */
   abort(): Promise<void>;
 }
 
@@ -156,8 +156,8 @@ export class PostgresHost {
     this.options = options;
     this.database = options.database ?? DEFAULT_DATABASE;
     this.user = options.user ?? DEFAULT_USER;
-    // The owned postgres: tear counts each test this process serves as two processes.
-    declareExtraProcesses(1);
+    // The owned postmaster and its guard.
+    declareExtraProcesses(2);
   }
 
   /** Opens a trial: closes a previous one, resets the database and makes new gates. */
@@ -195,6 +195,7 @@ export class PostgresHost {
       gates,
       probe,
       connectDeadlineMs: deadlineMs,
+      retireBackends: (pids) => running.server.retireBackends(pids),
       replaced: () => generation !== this.generation,
       connect: (signal) =>
         connectPostgres({
@@ -224,8 +225,11 @@ export class PostgresHost {
       await within(this.current?.close(), this.options.gates?.ioDeadlineMs ?? defaultIoDeadlineMs(process.env));
     } finally {
       if (this.starting === starting) this.starting = undefined;
-      await Promise.all([running.template.close(), running.gated.close(), running.admin.close()]);
-      await running.server.stop();
+      try {
+        await Promise.all([running.template.close(), running.gated.close(), running.admin.close()]);
+      } finally {
+        await running.server.stop();
+      }
     }
   }
 
@@ -250,6 +254,7 @@ export class PostgresHost {
           user: role,
           database,
           password: this.secret,
+          retireBackends: (pids) => server.retireBackends(pids),
         });
         listeners.push(listener);
         const port = await listener.listen();
@@ -281,8 +286,11 @@ export class PostgresHost {
         adminUrl: admin.url,
       };
     } catch (error) {
-      await Promise.all(listeners.map((listener) => listener.close()));
-      await server.stop();
+      try {
+        await Promise.all(listeners.map((listener) => listener.close()));
+      } finally {
+        await server.stop();
+      }
       throw error;
     }
   }
@@ -308,6 +316,7 @@ class PostgresTrialSession implements PostgresTrial {
   private readonly connect: (signal: AbortSignal) => Promise<PostgresClient>;
   private readonly connectDeadlineMs: number;
   private readonly disconnect: () => Promise<void>;
+  private readonly retireBackends: (pids: readonly number[]) => Promise<void>;
   private readonly replaced: () => boolean;
   private readonly unregisterAbort: () => void;
   /** The connection of `query`, and what destroys it while it is still opening. */
@@ -324,6 +333,7 @@ class PostgresTrialSession implements PostgresTrial {
     readonly connect: (signal: AbortSignal) => Promise<PostgresClient>;
     readonly connectDeadlineMs: number;
     readonly disconnect: () => Promise<void>;
+    readonly retireBackends: (pids: readonly number[]) => Promise<void>;
     readonly replaced: () => boolean;
   }) {
     this.url = options.url;
@@ -333,8 +343,9 @@ class PostgresTrialSession implements PostgresTrial {
     this.connect = options.connect;
     this.connectDeadlineMs = options.connectDeadlineMs;
     this.disconnect = options.disconnect;
+    this.retireBackends = options.retireBackends;
     this.replaced = options.replaced;
-    this.unregisterAbort = this.gates.onAbort(() => void this.abort());
+    this.unregisterAbort = this.gates.onAbort(() => void this.abort().catch(() => {}));
   }
 
   async query(sql: string): Promise<PostgresResult> {
@@ -357,7 +368,9 @@ class PostgresTrialSession implements PostgresTrial {
 
   abort(): Promise<void> {
     // One time only: the listeners then belong to the next trial.
-    return (this.aborting ??= this.drop());
+    // Dropping each connection removes its parked units. Leave the gates available to settle
+    // until close() tears them down.
+    return this.aborting ??= this.drop();
   }
 
   close(): Promise<void> {
@@ -392,16 +405,28 @@ class PostgresTrialSession implements PostgresTrial {
     // Destroys a socket whose handshake has not ended, so that nothing here waits for the server.
     this.opening?.abort();
     const session = this.session?.then(
-      (client) => client.close(),
+      async (client) => {
+        client.destroy();
+        if (client.backendPid !== undefined) await this.retireBackends([client.backendPid]);
+      },
       () => {},
     );
-    await Promise.all([this.disconnect(), session]);
+    const disconnected = this.disconnect();
+    // With no more units on these connections, a stalled cancel reply must not hold the trial open.
+    this.probe.stopInterrupts();
+    try {
+      await Promise.all([disconnected, session]);
+    } finally {
+      this.probe.close();
+    }
   }
 
   private async finish(): Promise<void> {
     this.unregisterAbort();
-    await this.abort();
-    this.gates.teardown();
-    this.probe.close();
+    try {
+      await this.abort();
+    } finally {
+      this.gates.teardown();
+    }
   }
 }

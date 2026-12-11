@@ -225,6 +225,7 @@ describePostgres("the life of a PostgreSQL host (requires TEAR_POSTGRES)", () =>
       ["-clisten-addresses=*"],
       ["-c", "Deadlock_Timeout=1s"],
       ["-c", "config_file=/tmp/other.conf"],
+      ["-c", "dynamic_shared_memory_type=posix"],
       ["-h", "0.0.0.0"],
       ["--lock_timeout=5s"],
       ["-c"],
@@ -233,13 +234,13 @@ describePostgres("the life of a PostgreSQL host (requires TEAR_POSTGRES)", () =>
     }
   });
 
-  // Catches: tear plans two processes for the work of one, or a refused host still counts one
-  test("declares one extra process for each host", () => {
+  // Catches: tear omits the owned postmaster or guard from the process budget
+  test("counts the postmaster and guard for each host", () => {
     const before = extraProcesses();
     expect(() => postgresServer({ postgresArgs: ["-c", "port=1"] })).toThrow();
     expect(extraProcesses()).toBe(before);
     makeHost();
-    expect(extraProcesses()).toBe(before + 1);
+    expect(extraProcesses()).toBe(before + 2);
   });
 
   // Catches: the database or user option is ignored
@@ -341,6 +342,7 @@ describePostgres("the life of a PostgreSQL host (requires TEAR_POSTGRES)", () =>
     while ((await trialSessions(socketDir)) === 0 && performance.now() < deadline) await Bun.sleep(10);
     await busy.abort();
     expect(await soon(running, 1_000)).toMatch(ENDED);
+    expect(await trialSessions(socketDir)).toBe(0);
     await host.close();
   }, 30_000);
 

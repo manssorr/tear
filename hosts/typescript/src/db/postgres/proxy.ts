@@ -108,11 +108,13 @@ export interface PostgresProxyOptions {
   readonly password: string;
   /** Real ms from accept to the end of the startup. Defaults to 30,000. */
   readonly startupDeadlineMs?: number;
+  /** Ends these backends on the owned server, and resolves after their exit. */
+  readonly retireBackends?: (pids: readonly number[]) => Promise<void>;
 }
 
 /** What the connections of one trial are registered with. */
 export type PostgresProxyBinding =
-  | { readonly gates: DbGates; readonly probe: ScopedLockProbe }
+  | { readonly gates: DbGates; readonly probe: Omit<ScopedLockProbe, "stopInterrupts"> }
   | { readonly gates?: undefined; readonly probe?: Pick<ScopedLockProbe, "track" | "untrack"> };
 
 /** A unit that waits for its turn: a batch with its steps, or a simple `Query`. */
@@ -184,6 +186,7 @@ class RelayConnection {
   /** Ends the gates' wait for that exit. */
   private exited: (() => void) | undefined;
   private readonly gone: () => void;
+  private readonly retire: () => void;
 
   constructor(
     client: net.Socket,
@@ -193,8 +196,10 @@ class RelayConnection {
     binding: PostgresProxyBinding,
     leaving: (untracked: Promise<void>) => void,
     gone: () => void,
+    retire: () => void,
   ) {
     this.gone = gone;
+    this.retire = retire;
     this.client = client;
     this.binding = binding;
     this.leaving = leaving;
@@ -217,8 +222,8 @@ class RelayConnection {
     this.client.on("close", () => this.leave());
   }
 
-  destroy(): void {
-    this.stopUpstream();
+  destroy(backendExit?: Promise<void>): void {
+    this.stopUpstream(backendExit);
     this.client.destroy();
   }
 
@@ -227,9 +232,10 @@ class RelayConnection {
     return this.phase.kind === "closed";
   }
 
-  /** The real process id of this connection's backend, once the startup ended. */
-  get serverId(): string | undefined {
-    return this.phase.kind === "relay" ? String(this.phase.realKey.processId) : undefined;
+  /** The real process id of this connection's backend, as soon as startup reports it. */
+  get backendPid(): number | undefined {
+    const phase = this.phase;
+    return phase.kind === "relay" || phase.kind === "upstream-startup" ? phase.realKey?.processId : undefined;
   }
 
   private upstream(): net.Socket | undefined {
@@ -238,15 +244,17 @@ class RelayConnection {
     return undefined;
   }
 
-  private stopUpstream(): void {
+  private stopUpstream(backendExit?: Promise<void>): void {
     const phase = this.phase;
+    if (phase.kind === "closed") return;
     const upstream = this.upstream();
     this.phase = { kind: "closed" };
     if (phase.kind === "relay") {
       phase.asserted?.release?.();
       phase.gated?.close(new Error("tear: PostgreSQL connection closed"));
-      // A sent unit may never get a ReadyForQuery. Release it after closing the gates connection.
-      phase.unit?.handle?.done(phase.unit.error ?? "08006");
+      // A unit awaiting the interrupt already got its result. A sent unit may never get one.
+      const { unit } = phase;
+      unit?.handle?.done(unit.state === "awaiting-interrupt" ? unit.error : unit.error ?? "08006");
     }
     this.queued.length = 0;
     this.batches.clear();
@@ -256,9 +264,20 @@ class RelayConnection {
       this.tracked = undefined;
     }
     upstream?.destroy();
-    // This backend's locks are free, or soon will be. It need not have had a statement in flight.
-    if (phase.kind === "relay" && phase.gated !== undefined) this.binding.gates?.locksReleased();
-    this.exited?.();
+    const released = () => {
+      if (phase.kind === "relay" && phase.gated !== undefined) this.binding.gates?.locksReleased();
+      this.exited?.();
+    };
+    if (backendExit === undefined) {
+      released();
+    } else {
+      // A socket we destroyed cannot tell us the backend exited. Hold choices until the
+      // admin connection confirms it, even if the connection had no statement in flight.
+      const pending = backendExit.then(released, () => this.exited?.());
+      if (phase.kind === "relay" && phase.gated !== undefined) {
+        void this.binding.gates?.track(phase.gated.name + ": retire", pending);
+      }
+    }
     this.gone();
   }
 
@@ -497,7 +516,7 @@ class RelayConnection {
         canWaitOnLock: submission.canWaitOnLock,
         send,
         fail: () => {
-          if (this.phase === phase && !this.left) this.destroy();
+          if (this.phase === phase && !this.left) this.retire();
         },
       });
     }
@@ -671,7 +690,7 @@ class RelayConnection {
       complete();
       this.sendNext();
     }, () => {
-      if (this.phase === phase) this.finish();
+      if (this.phase === phase) this.retire();
     });
   }
 
@@ -751,8 +770,11 @@ export class PostgresProxyListener {
   /** Undefined while no trial is open: the listener then refuses each connection. */
   private binding: PostgresProxyBinding | undefined = {};
   private readonly leaving = new Set<Promise<void>>();
+  private readonly retireBackends: PostgresProxyOptions["retireBackends"];
+  private retirementError: unknown;
 
   constructor(options: PostgresProxyOptions) {
+    this.retireBackends = options.retireBackends;
     const passwordDigest = digest(options.password);
     this.server = net.createServer({ allowHalfOpen: true }, (socket) => {
       const binding = this.binding;
@@ -767,13 +789,11 @@ export class PostgresProxyListener {
         passwordDigest,
         this.nextPid++,
         binding,
-        (untracked) => {
-          this.leaving.add(untracked);
-          void untracked.finally(() => this.leaving.delete(untracked));
-        },
+        (untracked) => this.trackExit(untracked),
         () => {
           if (socketClosed) this.connections.delete(relay);
         },
+        () => this.trackExit(this.retireConnections([relay])),
       );
       this.connections.add(relay);
       // It stays until both legs are gone, so that the end of the trial reaches either one.
@@ -805,19 +825,45 @@ export class PostgresProxyListener {
     this.binding = binding;
   }
 
-  /**
-   * Refuses new connections and closes both legs of each live one. It resolves when the probe let go
-   * of their backends. It does not wait for the backends to exit.
-   */
+  /** Refuses new connections, closes both legs, then waits for the backends to exit. */
   async endTrial(): Promise<void> {
     this.binding = undefined;
-    for (const relay of this.connections) relay.destroy();
-    await Promise.all(this.leaving);
+    const retired = this.retireConnections([...this.connections]);
+    await Promise.all([retired, ...this.leaving]);
+    if (this.retirementError !== undefined) throw this.retirementError;
   }
 
-  /** Closes the connection of one backend, so that the backend gets no further unit. */
+  /** Ends a backend whose cancel outcome is unknown, so it cannot get any more units. */
   retire(serverId: string): void {
-    for (const relay of this.connections) if (relay.serverId === serverId) relay.destroy();
+    for (const relay of this.connections) {
+      if (String(relay.backendPid) === serverId) {
+        this.trackExit(this.retireConnections([relay]));
+        return;
+      }
+    }
+  }
+
+  private retireConnections(relays: readonly RelayConnection[]): Promise<void> {
+    const pids = relays.flatMap((relay) => {
+      const pid = relay.backendPid;
+      return pid === undefined ? [] : [pid];
+    });
+    const retire = this.retireBackends;
+    // Drop all sockets and untrack each backend before the admin operation sends a signal.
+    const exited = pids.length > 0 && retire !== undefined ? Promise.resolve().then(() => retire(pids)) : undefined;
+    for (const relay of relays) relay.destroy(exited);
+    return exited ?? Promise.resolve();
+  }
+
+  private trackExit(work: Promise<void>): void {
+    this.leaving.add(work);
+    void work.then(
+      () => this.leaving.delete(work),
+      (error: unknown) => {
+        this.retirementError ??= error;
+        this.leaving.delete(work);
+      },
+    );
   }
 
   close(): Promise<void> {
@@ -826,7 +872,10 @@ export class PostgresProxyListener {
 
   private async stop(): Promise<void> {
     await this.listening?.catch(() => {});
-    await this.endTrial();
-    if (this.server.listening) await new Promise<void>((resolve) => this.server.close(() => resolve()));
+    try {
+      await this.endTrial();
+    } finally {
+      if (this.server.listening) await new Promise<void>((resolve) => this.server.close(() => resolve()));
+    }
   }
 }
