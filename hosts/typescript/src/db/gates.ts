@@ -32,6 +32,7 @@ const ABORT_MESSAGE = "DbGates: the trial was aborted";
 const CALL_TIMEOUT_ENV = "TEAR_CALL_TIMEOUT_MS";
 /** Half of tear's 10 s default host call timeout. */
 const DEFAULT_IO_DEADLINE_MS = 5_000;
+export const DEFAULT_DEADLOCK_GRACE_MS = 250;
 
 export interface DbGatesOptions extends StepSchedulerOptions {
   /** SQL text rules for every connection in these gates (default MySQL). */
@@ -240,7 +241,7 @@ export class DbGatesCore implements HostScheduler {
     this.onStuck = opts.onStuck ?? "timeout";
     this.pollMs = opts.pollMs ?? 2;
     this.weightSettleMs = opts.weightSettleMs ?? 50;
-    this.deadlockGraceMs = opts.deadlockGraceMs ?? 250;
+    this.deadlockGraceMs = opts.deadlockGraceMs ?? DEFAULT_DEADLOCK_GRACE_MS;
     this.lockSettleMs = opts.lockSettleMs ?? 0;
     this.quietWindowMs = opts.quietWindowMs ?? 0;
     if (!Number.isFinite(this.quietWindowMs) || this.quietWindowMs < 0) {
