@@ -23,6 +23,7 @@ import {
   readQuery,
   readReadyForQuery,
   readStartupPacket,
+  rewriteErrorResponse,
   type BackendKey,
   type MessageSpan,
   type StartupParameter,
@@ -134,7 +135,7 @@ interface QueuedUnit {
 }
 
 interface QueryUnit {
-  sent: boolean;
+  state: "parked" | "sent" | "awaiting-interrupt";
   /** The changes of its batch that the server did not confirm yet, in message order. */
   readonly changes: BatchChange[];
   handle?: StatementHandle;
@@ -286,7 +287,7 @@ class RelayConnection {
     phase.gated.close(new Error("tear: PostgreSQL connection closed"));
     this.client.end(() => this.client.destroy());
     phase.upstream.resume();
-    if (!phase.unit?.sent) this.terminate(phase);
+    if (phase.unit === undefined || phase.unit.state === "parked") this.terminate(phase);
   }
 
   /** Ends the backend, and holds each choice until it exited. */
@@ -465,9 +466,9 @@ class RelayConnection {
     const { message, steps, query } = next;
 
     const changes = steps?.filter((step): step is BatchChange => step.type !== "E") ?? [];
-    const unit: QueryUnit = { sent: false, changes };
+    const unit: QueryUnit = { state: "parked", changes };
     const send = () => {
-      unit.sent = true;
+      unit.state = "sent";
       phase.upstream.write(message);
     };
     phase.unit = unit;
@@ -622,6 +623,34 @@ class RelayConnection {
     else this.sendNext();
   }
 
+  private endUnit(phase: RelayPhase, unit: QueryUnit): void {
+    const complete = () => {
+      phase.unit = undefined;
+      // Before `done`, so that the gates make no choice between the two.
+      if (this.left) this.terminate(phase);
+      unit.handle?.done(unit.error);
+    };
+    const { binding } = this;
+    const interrupt = binding.gates !== undefined && unit.handle?.timedOut()
+      ? binding.probe.pendingInterrupt(String(phase.realKey.processId))
+      : undefined;
+    if (interrupt === undefined) {
+      complete();
+      return;
+    }
+
+    // Forward ReadyForQuery, but keep the next unit queued until the monitor answers. The
+    // statement can finish successfully while the cancel is still on its way.
+    unit.state = "awaiting-interrupt";
+    void interrupt.then(() => {
+      if (this.phase !== phase) return;
+      complete();
+      this.sendNext();
+    }, () => {
+      if (this.phase === phase) this.finish();
+    });
+  }
+
   private inspectReply(type: string, message: Buffer): { message: Buffer; fatal: boolean } {
     const phase = this.phase;
     const body = message.subarray(5);
@@ -654,12 +683,7 @@ class RelayConnection {
         } else if (phase.kind === "relay") {
           phase.status = status;
           const unit = phase.unit;
-          if (unit?.sent) {
-            phase.unit = undefined;
-            // Before `done`, so that the gates make no choice between the two.
-            if (this.left) this.terminate(phase);
-            unit.handle?.done(unit.error);
-          }
+          if (unit?.state === "sent") this.endUnit(phase, unit);
         } else {
           throw new ProtocolError("ReadyForQuery without BackendKeyData");
         }
@@ -667,11 +691,16 @@ class RelayConnection {
       }
       case "E": {
         const fields = readErrorResponse(body);
-        if (phase.kind === "relay" && phase.unit?.sent) {
-          phase.unit.error ??= fields.find(({ type }) => type === "C")?.value;
+        let code = fields.find(({ type }) => type === "C")?.value;
+        if (phase.kind === "relay" && phase.unit?.state === "sent") {
+          if (code === "57014" && phase.unit.handle?.timedOut()) {
+            code = "55P03";
+            message = rewriteErrorResponse(body, code, "canceling statement due to lock timeout");
+          }
+          phase.unit.error ??= code;
         }
         const severity = fields.find(({ type }) => type === "V") ?? fields.find(({ type }) => type === "S");
-        if (phase.kind === "upstream-startup" && fields.some(({ type, value }) => type === "C" && value === "53300")) {
+        if (phase.kind === "upstream-startup" && code === "53300") {
           const reason = fields.find(({ type }) => type === "M")?.value;
           message = buildErrorResponse({
             severity: "FATAL",

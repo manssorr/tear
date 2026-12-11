@@ -528,7 +528,7 @@ describePostgres("PostgreSQL extended query gates (requires TEAR_POSTGRES)", () 
     trial.gates.takeEvents();
     const prepare = [buildParse("read", "SELECT balance FROM accounts"), buildDescribe("S", "read"), buildSync()];
 
-    expect((await unit(wire, ...prepare)).codes).toEqual(["57014"]);
+    expect((await unit(wire, ...prepare)).codes).toEqual(["55P03"]);
     const timeouts = trial.gates.takeEvents().filter(({ name }) => name === "db.timeout");
     expect(timeouts.map(({ data }) => data.label)).toEqual(["c2: command"]);
     await holder.query("COMMIT");
@@ -574,7 +574,7 @@ describePostgres("PostgreSQL extended query gates (requires TEAR_POSTGRES)", () 
     await holder.query("UPDATE accounts SET balance = 5");
     trial.gates.takeEvents();
 
-    expect((await unit(wire, run("s"))).codes).toEqual(["57014"]);
+    expect((await unit(wire, run("s"))).codes).toEqual(["55P03"]);
     const timeouts = trial.gates.takeEvents().filter(({ name }) => name === "db.timeout");
     expect(timeouts.map(({ data }) => data.label)).toEqual(["c2: UPDATE accounts"]);
     await holder.query("ROLLBACK");
@@ -677,6 +677,7 @@ async function withPeer(
           lockWaits.interrupted(serverId);
           return "sent";
         },
+        pendingInterrupt: () => undefined,
         close: () => {},
       },
     });

@@ -38,8 +38,9 @@ export interface LockProbe {
   snapshot(): Promise<LockSnapshot>;
   /**
    * Ends the statement running on server connection `serverId` the way a lock-wait timeout would:
-   * the statement is rolled back, the transaction and connection stay open. The statement's
-   * submitter then sees `timedOut()` true and reports the driver's lock-wait-timeout error.
+   * the connection stays open. MySQL rolls back the statement and keeps the transaction open.
+   * PostgreSQL aborts the active transaction or subtransaction and releases its locks. The submitter sees
+   * `timedOut()` true and reports the driver's lock-wait-timeout error.
    * A probe may resolve with whether it sent the cancel. A rejection fails the trial.
    */
   interrupt(serverId: string): Promise<void | "sent" | "not sent">;
