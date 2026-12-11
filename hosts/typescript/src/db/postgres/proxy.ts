@@ -1,5 +1,7 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import net from "node:net";
+import { raw } from "../../system/raw.ts";
+import type { ScopedLockProbe } from "./probe.ts";
 import {
   MessageFramer,
   ProtocolError,
@@ -22,6 +24,9 @@ import {
 
 const SYNTHETIC_PID_BASE = 2 ** 30;
 const REFUSE_ENCRYPTION = Buffer.from("N");
+const MAX_PASSWORD_MESSAGE = 10_000;
+// Ring 3: this bounds a client or a server that never finishes the startup, outside the schedule.
+const STARTUP_DEADLINE_MS = 30_000;
 const WATCHED_TIMEOUTS = new Set([
   "lock_timeout",
   "statement_timeout",
@@ -95,6 +100,14 @@ export interface PostgresProxyOptions {
   readonly user: string;
   readonly database: string;
   readonly password: string;
+  /** Real ms from accept to the end of the startup. Defaults to 30,000. */
+  readonly startupDeadlineMs?: number;
+}
+
+/** What the connections of one trial are registered with. */
+export interface PostgresProxyBinding {
+  /** Watches each upstream backend of the trial for lock waits. */
+  readonly probe?: Pick<ScopedLockProbe, "track" | "untrack">;
 }
 
 type Phase =
@@ -115,14 +128,29 @@ class RelayConnection {
   private readonly options: PostgresProxyOptions;
   private readonly passwordDigest: Buffer;
   private readonly syntheticPid: number;
+  private readonly probe: PostgresProxyBinding["probe"];
+  /** Keeps an untrack that has not returned, so that the listener can wait for it. */
+  private readonly leaving: (untracked: Promise<void>) => void;
+  private startupDeadline: ReturnType<typeof raw.setTimeout> | undefined;
+  /** The backend that the probe watches for this connection. */
+  private tracked: string | undefined;
 
   constructor(
     client: net.Socket,
     options: PostgresProxyOptions,
     passwordDigest: Buffer,
     syntheticPid: number,
+    binding: PostgresProxyBinding,
+    leaving: (untracked: Promise<void>) => void,
   ) {
     this.client = client;
+    this.probe = binding.probe;
+    this.leaving = leaving;
+    const startupMs = options.startupDeadlineMs ?? STARTUP_DEADLINE_MS;
+    this.startupDeadline = raw.setTimeout(
+      () => this.fatal("08006", "the startup did not complete in " + startupMs + " ms"),
+      startupMs,
+    );
     this.options = options;
     this.passwordDigest = passwordDigest;
     this.syntheticPid = syntheticPid;
@@ -139,6 +167,11 @@ class RelayConnection {
     this.client.destroy();
   }
 
+  /** The real process id of this connection's backend, once the startup ended. */
+  get serverId(): string | undefined {
+    return this.phase.kind === "relay" ? String(this.phase.realKey.processId) : undefined;
+  }
+
   private upstream(): net.Socket | undefined {
     const phase = this.phase;
     if (phase.kind === "upstream-startup" || phase.kind === "relay") return phase.upstream;
@@ -149,6 +182,11 @@ class RelayConnection {
     const upstream = this.upstream();
     this.phase = { kind: "closed" };
     this.queued.length = 0;
+    raw.clearTimeout(this.startupDeadline);
+    if (this.tracked !== undefined) {
+      this.leaving(this.probe!.untrack(this.tracked));
+      this.tracked = undefined;
+    }
     upstream?.destroy();
   }
 
@@ -235,6 +273,7 @@ class RelayConnection {
     const phase = this.phase;
     if (phase.kind === "password") {
       if (span.type !== "p") throw new ProtocolError("expected PasswordMessage");
+      if (span.length > MAX_PASSWORD_MESSAGE) throw new ProtocolError("PasswordMessage is too long");
       const message = this.frontendMessage.push(span);
       if (message === undefined) return;
       const supplied = readPasswordMessage(message.subarray(5));
@@ -290,6 +329,7 @@ class RelayConnection {
     if (this.phase.kind === "closed") return;
     const writes: Buffer[] = [];
     let close = false;
+    const starting = this.phase.kind === "upstream-startup";
     try {
       for (const span of this.backend.push(chunk)) {
         switch (span.type) {
@@ -320,6 +360,29 @@ class RelayConnection {
       // The upstream stream might already end in a partial frame. Close without injecting bytes.
       close = true;
     }
+    if (!close && starting && this.serverId !== undefined && this.probe !== undefined) this.register(writes);
+    else this.deliver(writes, close);
+  }
+
+  /** Holds the first ReadyForQuery, and each queued unit, until the probe watches the backend. */
+  private register(writes: Buffer[]): void {
+    const phase = this.phase;
+    if (phase.kind !== "relay") return;
+    phase.inFlight = true;
+    phase.upstream.pause();
+    this.tracked = this.serverId!;
+    this.probe!.track(this.tracked).then(
+      () => {
+        if (this.phase !== phase) return;
+        phase.inFlight = false;
+        phase.upstream.resume();
+        this.deliver(writes, false);
+      },
+      () => this.fatal("08006", "could not watch the backend for lock waits"),
+    );
+  }
+
+  private deliver(writes: Buffer[], close: boolean): void {
     // Coalesce at most one read's spans, not a result. Forward large bodies in pieces.
     if (writes.length > 0) {
       const bytes = writes.length === 1 ? writes[0] : Buffer.concat(writes);
@@ -349,6 +412,7 @@ class RelayConnection {
       case "Z": {
         const status = readReadyForQuery(body);
         if (phase.kind === "upstream-startup" && phase.realKey !== undefined) {
+          raw.clearTimeout(this.startupDeadline);
           this.phase = { kind: "relay", upstream: phase.upstream, realKey: phase.realKey, status, inFlight: false };
         } else if (phase.kind === "relay") {
           phase.status = status;
@@ -361,6 +425,15 @@ class RelayConnection {
       case "E": {
         const fields = readErrorResponse(body);
         const severity = fields.find(({ type }) => type === "V") ?? fields.find(({ type }) => type === "S");
+        if (phase.kind === "upstream-startup" && fields.some(({ type, value }) => type === "C" && value === "53300")) {
+          const reason = fields.find(({ type }) => type === "M")?.value;
+          message = buildErrorResponse({
+            severity: "FATAL",
+            code: "53300",
+            message: "tear: the owned server has no free connection slot (" + reason + "). " +
+              "Open fewer connections in a trial, or raise max_connections with postgresArgs.",
+          });
+        }
         return { message, fatal: severity?.value === "FATAL" || severity?.value === "PANIC" };
       }
     }
@@ -375,15 +448,22 @@ export class PostgresProxyListener {
   private nextPid = SYNTHETIC_PID_BASE;
   private listening: Promise<number> | undefined;
   private closing: Promise<void> | undefined;
+  /** Undefined while no trial is open: the listener then refuses each connection. */
+  private binding: PostgresProxyBinding | undefined = {};
+  private readonly leaving = new Set<Promise<void>>();
 
   constructor(options: PostgresProxyOptions) {
     const passwordDigest = digest(options.password);
     this.server = net.createServer({ allowHalfOpen: true }, (socket) => {
-      if (this.closing !== undefined || this.nextPid > 0x7fff_ffff) {
+      const binding = this.binding;
+      if (binding === undefined || this.closing !== undefined || this.nextPid > 0x7fff_ffff) {
         socket.destroy();
         return;
       }
-      const relay = new RelayConnection(socket, options, passwordDigest, this.nextPid++);
+      const relay = new RelayConnection(socket, options, passwordDigest, this.nextPid++, binding, (untracked) => {
+        this.leaving.add(untracked);
+        void untracked.finally(() => this.leaving.delete(untracked));
+      });
       this.connections.add(relay);
       socket.once("close", () => this.connections.delete(relay));
     });
@@ -405,13 +485,33 @@ export class PostgresProxyListener {
     });
   }
 
+  /** Accepts connections for a trial, and registers them with what the trial gives. */
+  beginTrial(binding: PostgresProxyBinding = {}): void {
+    this.binding = binding;
+  }
+
+  /**
+   * Refuses new connections and closes both legs of each live one. It resolves when the probe let go
+   * of their backends. It does not wait for the backends to exit.
+   */
+  async endTrial(): Promise<void> {
+    this.binding = undefined;
+    for (const relay of this.connections) relay.destroy();
+    await Promise.all(this.leaving);
+  }
+
+  /** Closes the connection of one backend, so that the backend gets no further unit. */
+  retire(serverId: string): void {
+    for (const relay of this.connections) if (relay.serverId === serverId) relay.destroy();
+  }
+
   close(): Promise<void> {
     return this.closing ??= this.stop();
   }
 
   private async stop(): Promise<void> {
     await this.listening?.catch(() => {});
-    for (const relay of this.connections) relay.destroy();
+    await this.endTrial();
     if (this.server.listening) await new Promise<void>((resolve) => this.server.close(() => resolve()));
   }
 }

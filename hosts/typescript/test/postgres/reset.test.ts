@@ -208,6 +208,30 @@ describePostgres("PostgreSQL trial reset (requires TEAR_POSTGRES)", () => {
     });
   });
 
+  // Catches: a setting that setup() put on the template database is lost in the trial database
+  test("copies the template database settings, also those of one role", async () => {
+    await withClient(TEMPLATE, (client) => client.query(`
+      ALTER DATABASE tear_template SET search_path = public, pg_catalog;
+      ALTER DATABASE tear_template SET work_mem = '1234kB';
+      ALTER ROLE ${APP} IN DATABASE tear_template SET application_name = 'from setup';
+    `));
+    try {
+      await server.resetDatabase(TRIAL, APP);
+      await server.resetDatabase(TRIAL, APP);
+      await withClient(TRIAL, async (client) => {
+        const [settings] = await client.query(`
+          SELECT current_setting('search_path'), current_setting('work_mem'), current_setting('application_name')
+        `);
+        expect(settings?.rows).toEqual([["public, pg_catalog", "1234kB", "from setup"]]);
+      });
+    } finally {
+      await withClient(TEMPLATE, (client) => client.query(`
+        ALTER DATABASE tear_template RESET ALL;
+        ALTER ROLE ${APP} IN DATABASE tear_template RESET ALL;
+      `));
+    }
+  });
+
   // Catches: concurrent resets race to create the same trial database
   test("runs concurrent resets in order", async () => {
     await server.resetDatabase(TRIAL, APP);

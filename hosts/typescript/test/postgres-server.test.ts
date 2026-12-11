@@ -1,7 +1,12 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { PostgresServer, type PostgresServerOptions, type PostgresServerTarget } from "../src/db/postgres/server.ts";
+import {
+  PostgresServer,
+  signalSetupGroup,
+  type PostgresServerOptions,
+  type PostgresServerTarget,
+} from "../src/db/postgres/server.ts";
 
 const POSTGRES = process.env["TEAR_POSTGRES"];
 const describePostgres = POSTGRES ? describe : describe.skip;
@@ -19,6 +24,21 @@ function alive(pid: number): boolean {
     return false;
   }
 }
+
+describe("the signal to a setup process group", () => {
+  function failsWith(code: string): () => true {
+    return () => {
+      throw Object.assign(new Error("kill " + code), { code });
+    };
+  }
+
+  // Catches: EPERM from a group that holds only zombies replaces the timeout message on macOS
+  test("treats EPERM and ESRCH as a group that is gone, and nothing else", () => {
+    expect(signalSetupGroup(4242, 0, failsWith("EPERM"))).toBe(false);
+    expect(signalSetupGroup(4242, 0, failsWith("ESRCH"))).toBe(false);
+    expect(() => signalSetupGroup(4242, 0, failsWith("EINVAL"))).toThrow("kill EINVAL");
+  });
+});
 
 describePostgres("owned PostgreSQL server (requires TEAR_POSTGRES)", () => {
   let root: string;

@@ -363,4 +363,145 @@ describePostgres("PostgreSQL ungated relay (requires TEAR_POSTGRES)", () => {
     client.send(buildParse("", "SELECT 1"));
     expect(await fatal(client, "0A000")).toContain("tear:");
   });
+
+  /** A listener of the same server with a probe whose calls the test answers. */
+  async function probedListener(options: { readonly startupDeadlineMs?: number } = {}) {
+    const listener = new PostgresProxyListener({
+      socketPath: target.socketPath,
+      user: USER,
+      database: DATABASE,
+      password: PASSWORD,
+      ...options,
+    });
+    const tracked: string[] = [];
+    const untracked: string[] = [];
+    let admit!: () => void;
+    let release!: () => void;
+    const admitted = new Promise<void>((resolve) => (admit = resolve));
+    const released = new Promise<void>((resolve) => (release = resolve));
+    listener.beginTrial({
+      probe: {
+        track(serverId) {
+          tracked.push(serverId);
+          return admitted;
+        },
+        untrack(serverId) {
+          untracked.push(serverId);
+          return released;
+        },
+      },
+    });
+    return { listener, port: await listener.listen(), tracked, untracked, admit, release };
+  }
+
+  async function backendPid(client: Wire): Promise<string> {
+    client.send(buildQuery("SELECT pg_backend_pid()"));
+    return (await singleColumn(client))!;
+  }
+
+  // Catches: a session gets a statement while a cancel of an older registration can still arrive
+  test("holds the first ReadyForQuery until the probe watches the backend", async () => {
+    const { listener, port, tracked, admit, release } = await probedListener();
+    const client = await Wire.connect(port);
+    try {
+      client.send(startup());
+      expect((await client.next()).type).toBe("R");
+      client.send(buildPasswordMessage(PASSWORD));
+      let ready = false;
+      const login = (async () => {
+        while ((await client.next()).type !== "Z");
+        ready = true;
+      })();
+      const deadline = performance.now() + 2_000;
+      while (tracked.length === 0 && performance.now() < deadline) await Bun.sleep(5);
+      await Bun.sleep(50);
+      expect(ready).toBe(false);
+      admit();
+      await login;
+      expect(tracked).toEqual([await backendPid(client)]);
+    } finally {
+      admit();
+      release();
+      client.destroy();
+      await listener.close();
+    }
+  });
+
+  // Catches: the trial ends while the probe still holds a backend of it
+  test("ends a trial only after the probe let go of each backend, and then refuses connections", async () => {
+    const { listener, port, untracked, admit, release } = await probedListener();
+    const client = await Wire.connect(port);
+    try {
+      admit();
+      client.send(startup());
+      await login(client);
+      const pid = await backendPid(client);
+      let ended = false;
+      const end = listener.endTrial().then(() => (ended = true));
+      expect(await client.nextOrClose()).toBeNull();
+      await Bun.sleep(50);
+      expect(ended).toBe(false);
+      expect(untracked).toEqual([pid]);
+      release();
+      await end;
+      const refused = await Wire.connect(port);
+      expect(await refused.nextOrClose()).toBeNull();
+    } finally {
+      release();
+      client.destroy();
+      await listener.close();
+    }
+  });
+
+  // Catches: a backend whose cancel outcome is unknown gets another unit
+  test("retire closes the connection of that backend and no other", async () => {
+    const { listener, port, admit, release } = await probedListener();
+    const [first, second] = [await Wire.connect(port), await Wire.connect(port)];
+    try {
+      admit();
+      release();
+      for (const client of [first, second]) {
+        client.send(startup());
+        await login(client);
+      }
+      listener.retire(await backendPid(first));
+      expect(await first.nextOrClose()).toBeNull();
+      expect(await backendPid(second)).toMatch(/^[0-9]+$/);
+    } finally {
+      first.destroy();
+      second.destroy();
+      await listener.close();
+    }
+  });
+
+  // Catches: a client that never finishes the startup keeps its connection for ever
+  test("ends a startup that passes its deadline, and no connection that finished one", async () => {
+    const { listener, port, admit, release } = await probedListener({ startupDeadlineMs: 300 });
+    const silent = await Wire.connect(port);
+    const client = await Wire.connect(port);
+    try {
+      admit();
+      release();
+      client.send(startup());
+      await login(client);
+      await fatal(silent, "08006");
+      await Bun.sleep(100);
+      expect(await backendPid(client)).toMatch(/^[0-9]+$/);
+    } finally {
+      silent.destroy();
+      client.destroy();
+      await listener.close();
+    }
+  });
+
+  // Catches: a client without the password makes the proxy buffer a message of any size
+  test("refuses a PasswordMessage above 10,000 bytes before it arrives", async () => {
+    const client = await openWire();
+    client.send(startup());
+    expect(readAuthentication((await client.next()).body)).toBe(3);
+    const header = Buffer.from("p\0\0\0\0");
+    header.writeInt32BE(10_001, 1);
+    client.send(header);
+    await fatal(client, "08P01");
+  });
 });
