@@ -70,6 +70,21 @@ export interface DbGatesOptions extends StepSchedulerOptions {
    * With a wait-for cycle at the deadline, the deadline moves one time, `deadlockGraceMs` later.
    */
   readonly lockSettleMs?: number;
+  /**
+   * Real ms without gate activity that a driving request needs, on top of the turn rule, before it
+   * counts as quiet (default 0: the turn rule alone; `postgresServer()` sets 50). Behind a wire
+   * proxy, an actor's next statement crosses TCP after its reply and can arrive after the turns, so
+   * a choice would miss it. The wire does not say whether another statement is coming. It is in the
+   * host (Ring 3), because only the gates decide which statements a choice sees.
+   *
+   * Cost at 50 ms, measured with Prisma and a PostgreSQL relay: 51 to 54 ms median from reply to
+   * choice, about 0.52 s for 10 choices. A statement that arrives later than the window still misses
+   * its choice. When activity never leaves a window free, settle reports no-quiet after
+   * `ioDeadlineMs` plus one window. With a wait-for cycle at that point, the bound moves one time,
+   * `deadlockGraceMs` later. It must be a finite number of 0 or more. At 0 the gates neither read
+   * the clock nor start a timer for it.
+   */
+  readonly quietWindowMs?: number;
 }
 
 /** The real time and timers the gates run on. Only `DbGatesCore` takes one. */
@@ -85,6 +100,9 @@ const rawClock: GatesClock = {
   setTimeout: (run, ms) => raw.setTimeout(run, ms),
   clearTimeout: (timer) => raw.clearTimeout(timer as ReturnType<typeof raw.setTimeout>),
 };
+
+/** A step of the wall clock must not end or stretch a quiet window. */
+const monotonicClock: GatesClock = { ...rawClock, now: raw.performanceNow };
 
 /** One `takeEvents` entry: a statement or gate the gates released, saw waiting, or ended. */
 export interface DbGateEvent {
@@ -173,6 +191,7 @@ export class DbGatesCore implements HostScheduler {
   private readonly weightSettleMs: number;
   private readonly deadlockGraceMs: number;
   private readonly lockSettleMs: number;
+  private readonly quietWindowMs: number;
   private readonly clock: GatesClock;
   private readonly taskContext = new AsyncLocalStorage<string>();
   private readonly stallListeners = new Set<(outcome: SchedulerSettle | null) => void>();
@@ -184,6 +203,7 @@ export class DbGatesCore implements HostScheduler {
   private realCount = 0;
   private pseudoCount = 0;
   private activity = 0;
+  private activityAt = 0;
   private activityWaiters: Array<() => void> = [];
   private readonly timerHandles = new Set<unknown>();
   private driver: Promise<Outcome> | null = null;
@@ -213,7 +233,7 @@ export class DbGatesCore implements HostScheduler {
   private stalled = false;
   private readonly abortListeners = new Set<() => void>();
 
-  constructor(opts: DbGatesOptions = {}, clock: GatesClock = rawClock) {
+  constructor(opts: DbGatesOptions = {}, clock: GatesClock = (opts.quietWindowMs ?? 0) > 0 ? monotonicClock : rawClock) {
     this.steps = new StepScheduler(opts);
     this.dialect = opts.dialect ?? mysqlDialect;
     this.ioDeadlineMs = opts.ioDeadlineMs ?? defaultIoDeadlineMs(process.env);
@@ -222,6 +242,10 @@ export class DbGatesCore implements HostScheduler {
     this.weightSettleMs = opts.weightSettleMs ?? 50;
     this.deadlockGraceMs = opts.deadlockGraceMs ?? 250;
     this.lockSettleMs = opts.lockSettleMs ?? 0;
+    this.quietWindowMs = opts.quietWindowMs ?? 0;
+    if (!Number.isFinite(this.quietWindowMs) || this.quietWindowMs < 0) {
+      throw new Error(`tear: quietWindowMs must be a finite number of 0 or more, not ${this.quietWindowMs}`);
+    }
     this.clock = clock;
   }
 
@@ -772,13 +796,15 @@ export class DbGatesCore implements HostScheduler {
 
   /**
    * Waits until every in-flight unit is done or a sent statement the server reports waiting, with
-   * no wait-for cycle younger than the deadlock grace, and no activity for several raw macrotasks.
-   * Polls the probes while statements are in flight.
+   * no wait-for cycle younger than the deadlock grace, and no activity for several raw macrotasks
+   * and, in a driving request, for `quietWindowMs`. Polls the probes while statements are in flight.
    */
   private async waitQuiet(gen: number): Promise<QuietResult> {
     let seen = this.activity;
     let quiet = 0;
     let nextPoll = 0;
+    // Only a window can keep this wait from its end, so at 0 the clock is not read for it.
+    const bound = this.quietWindowMs > 0 ? { began: this.clock.now(), extended: false } : null;
     for (;;) {
       if (this.generation !== gen) return { kind: "teardown" };
       if (!this.driving && !this.observing) return { kind: "paused" };
@@ -787,6 +813,9 @@ export class DbGatesCore implements HostScheduler {
       const now = this.clock.now();
       const overdue = units.filter((unit) => !unit.waiting && now - unit.since >= this.ioDeadlineMs);
       if (overdue.length > 0) return { kind: "io", pendingIo: overdue.map((unit) => unit.label) };
+      // Before the probes: a stream of completions can make each probe stale and probe again.
+      const restless = bound === null ? null : this.neverQuiet(bound, statements > 0 && now >= nextPoll);
+      if (restless !== null) return { kind: "io", pendingIo: restless };
       // A completion since the last probe may have released a lock a statement is still marked
       // waiting on: an autocommit or multi-statement COMMIT, a DDL, `SET autocommit = 1`, a
       // RESET, a released user lock. Quiet, a release or a timeout must not rest on the old
@@ -816,6 +845,14 @@ export class DbGatesCore implements HostScheduler {
       }
       if (this.cycleBlocked()) {
         await this.waitActivityOr(Math.max(0, nextPoll - this.clock.now()));
+        continue;
+      }
+      const window = this.quietWindowRemaining();
+      if (window > 0) {
+        // One poll interval at most, so that probes, deadlines and a pause go on. The turns start
+        // over: all of them must pass after the window.
+        await this.waitActivityOr(Math.min(window, Math.max(1, this.pollMs)));
+        quiet = 0;
         continue;
       }
       await rawMacrotask();
@@ -948,6 +985,35 @@ export class DbGatesCore implements HostScheduler {
     }
   }
 
+  /** How long gate activity must still stay away. A read-only hook makes no choice, so none. */
+  private quietWindowRemaining(): number {
+    if (this.quietWindowMs <= 0 || this.observing) return 0;
+    return Math.max(0, this.activityAt + this.quietWindowMs - this.clock.now());
+  }
+
+  /**
+   * The no-quiet report for a wait for quiet that did not end, or null: short statements that each
+   * meet their I/O deadline can restart the window for ever. The extra window is for a statement
+   * that answers just inside its deadline. As for the `lockSettleMs` hold, a cycle at the bound
+   * moves it one time by `deadlockGraceMs`, because the server may be breaking a deadlock.
+   */
+  private neverQuiet(wait: { readonly began: number; extended: boolean }, pollDue: boolean): string[] | null {
+    if (this.observing) return null;
+    const budget = this.ioDeadlineMs + this.quietWindowMs;
+    const late = this.clock.now() - wait.began - budget;
+    if (late < 0) return null;
+    if (this.cycle) wait.extended = true;
+    if (late < this.deadlockGraceMs) {
+      if (wait.extended) return null;
+      // A transaction end clears the cycle until the next snapshot: read that one first. Past the
+      // grace this no longer delays the report, so completions that outrun the probes cannot.
+      if (pollDue || this.completionGen !== this.polledCompletionGen) return null;
+    }
+    const pending = [...this.parkedItems(), ...this.units()].map((item) => item.label);
+    const waited = Math.round(this.clock.now() - wait.began);
+    return [`the database gates did not become quiet in ${waited} ms: ${pending.join(", ") || "activity does not stop"}`];
+  }
+
   /** Step 3: every sent statement waits on a lock and nothing is runnable. */
   private async handleStuck(gen: number, waiting: readonly GatedItem[]): Promise<Outcome | null> {
     if (this.onStuck === "fail") {
@@ -1023,6 +1089,7 @@ export class DbGatesCore implements HostScheduler {
 
   private bump(): void {
     this.activity++;
+    if (this.quietWindowMs > 0) this.activityAt = this.clock.now();
     const waiters = this.activityWaiters;
     this.activityWaiters = [];
     for (const wake of waiters) wake();

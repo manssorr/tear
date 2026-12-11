@@ -214,6 +214,74 @@ describePostgres("PostgreSQL simple query gates (requires TEAR_POSTGRES)", () =>
   });
 });
 
+describePostgres("PostgreSQL quiet window (requires TEAR_POSTGRES)", () => {
+  const ROUNDS = 20;
+  const QUERIES = 5;
+  /** Real ms of client work after a reply: more than the turn rule waits, less than the window. */
+  const CLIENT_WORK_MS = 5;
+  let host: PostgresHost;
+
+  beforeAll(() => {
+    host = postgresServer();
+  });
+
+  afterAll(async () => {
+    await host?.close();
+  });
+
+  /** Two actors, each with awaited queries one after the other. Returns what each choice saw. */
+  async function choices(gates?: { quietWindowMs: number }): Promise<{ runnable: string[][]; released: string }> {
+    const trial = await host.trial({ gates });
+    const clients: Client[] = [];
+    try {
+      for (let i = 0; i < 2; i++) clients.push(await connect(trial.url));
+      // Both first queries are parked before the first choice.
+      trial.gates.pause();
+      const actors = Promise.all(
+        clients.map(async (client) => {
+          for (let query = 0; query < QUERIES; query++) {
+            await client.query("SELECT 1");
+            await Bun.sleep(CLIENT_WORK_MS);
+          }
+        }),
+      );
+      void actors.catch(() => {});
+      await waitForPending(trial.gates, ["c1: SELECT", "c2: SELECT"]);
+      trial.gates.begin(undefined);
+      trial.gates.resume();
+      await actors;
+      const released = trial.gates.takeEvents().filter(({ name }) => name === "db.release");
+      return {
+        runnable: trial.gates.log().decisions.map((decision) => decision.runnable),
+        released: released.map(({ data }) => data.conn).join(" "),
+      };
+    } finally {
+      await Promise.all(clients.map((client) => client.end()));
+      await trial.close();
+    }
+  }
+
+  // The default order takes c1 while it has a unit, so c2's first unit stays a candidate.
+  const expected = {
+    runnable: Array.from({ length: QUERIES }, (_, query) => [String(1_000_001 + query), "2000001"]),
+    released: [...Array(QUERIES).fill("c1"), ...Array(QUERIES).fill("c2")].join(" "),
+  };
+
+  // Catches: postgresServer() leaves the shared window of 0, so an actor's next unit misses a choice
+  test("has both actors at each choice with the host default", async () => {
+    for (let round = 0; round < ROUNDS; round++) expect(await choices()).toEqual(expected);
+  }, 60_000);
+
+  // Catches: an explicit quietWindowMs of 0 is replaced by the host default
+  test("misses units with an explicit quiet window of 0", async () => {
+    let missed = 0;
+    for (let round = 0; round < ROUNDS; round++) {
+      if (!Bun.deepEquals(await choices({ quietWindowMs: 0 }), expected)) missed++;
+    }
+    expect(missed).toBeGreaterThan(0);
+  }, 60_000);
+});
+
 /** A PostgreSQL peer whose replies the test controls at each unit boundary. */
 async function withPeer(
   run: (client: Wire, peer: Wire, socket: net.Socket, gates: DbGates) => Promise<void>,
