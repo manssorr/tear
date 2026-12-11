@@ -51,6 +51,8 @@ export interface ScopedLockProbe extends LockProbe {
    * fail the trial and send that backend no further unit.
    */
   interrupt(serverId: string): Promise<"sent" | "not sent">;
+  /** The interrupt for this backend, including time spent queued before the socket write. */
+  pendingInterrupt(serverId: string): Promise<"sent" | "not sent"> | undefined;
 }
 
 export interface ScopedLockProbeOptions {
@@ -105,6 +107,7 @@ class ScopedProbe implements ScopedLockProbe {
   private readonly tracked = new Map<string, symbol>();
   /** The last cancel written to the monitor. Operations run one at a time, so no other is on the way. */
   private cancel: { readonly serverId: string; readonly answered: Promise<void> } | undefined;
+  private readonly interrupts = new Map<string, Promise<"sent" | "not sent">>();
   /** The open monitor, if there is one. */
   private monitor: PostgresClient | undefined;
   /** Gives up the snapshot in flight. */
@@ -153,7 +156,7 @@ class ScopedProbe implements ScopedLockProbe {
     if (registration === undefined) {
       throw new Error(`scopedLockProbe: does not track "${serverId}", so does not cancel it`);
     }
-    return this.operation(async () => {
+    const interrupt = this.operation(async () => {
       const monitor = await this.bounded(new AbortController(), "connect", (signal) => this.open(signal));
       // No await between this check and the write: an `untrack` finds one or the other.
       if (this.tracked.get(serverId) !== registration) return "not sent";
@@ -174,6 +177,16 @@ class ScopedProbe implements ScopedLockProbe {
       }
       return "sent";
     });
+    this.interrupts.set(serverId, interrupt);
+    try {
+      return await interrupt;
+    } finally {
+      if (this.interrupts.get(serverId) === interrupt) this.interrupts.delete(serverId);
+    }
+  }
+
+  pendingInterrupt(serverId: string): Promise<"sent" | "not sent"> | undefined {
+    return this.interrupts.get(serverId);
   }
 
   close(): void {
