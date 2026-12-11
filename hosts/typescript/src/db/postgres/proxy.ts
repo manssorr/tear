@@ -146,6 +146,7 @@ interface RelayPhase {
     readonly held: Buffer[];
     /** Gets the server's bytes that the client did not get, as they arrived. */
     readonly done: (rest: Buffer) => void;
+    release?: () => void;
   };
   unit?: QueryUnit;
   gated?: GatedConnection;
@@ -242,6 +243,7 @@ class RelayConnection {
     const upstream = this.upstream();
     this.phase = { kind: "closed" };
     if (phase.kind === "relay") {
+      phase.asserted?.release?.();
       phase.gated?.close(new Error("tear: PostgreSQL connection closed"));
       // A sent unit may never get a ReadyForQuery. Release it after closing the gates connection.
       phase.unit?.handle?.done(phase.unit.error ?? "08006");
@@ -273,6 +275,7 @@ class RelayConnection {
     }
     if (this.left) return;
     this.left = true;
+    phase.asserted?.release?.();
     this.queued.length = 0;
     // Fails the units that the gates did not send.
     phase.gated.close(new Error("tear: PostgreSQL connection closed"));
@@ -457,22 +460,28 @@ class RelayConnection {
 
   private sendNext(): void {
     const phase = this.phase;
-    if (phase.kind !== "relay" || !phase.ready || phase.unit !== undefined || phase.asserted !== undefined) return;
-    if (this.queued.length === 0) return;
+    if (phase.kind !== "relay" || !phase.ready || this.left || phase.unit !== undefined || phase.asserted !== undefined) return;
     // Only the free connection can re-assert. In particular, a late cancel must have returned.
+    // In status E, an idle timeout can still fire until the client rolls back.
     if (phase.needsTimeoutAssert && phase.status !== "E") {
+      if (this.partialReply) return;
       phase.needsTimeoutAssert = false;
       this.assertTimeouts(phase, (rest) => this.onUpstreamData(rest));
       return;
     }
-    const next = this.queued.shift()!;
+    const next = this.queued.shift();
+    if (next === undefined) return;
     const { message, steps, query } = next;
 
-    const changes = steps?.filter((step): step is BatchChange => step.type !== "E") ?? [];
     // No unit is in flight now, so the batch is read against what the server holds.
-    const submission = query ?? (steps !== undefined && phase.gated !== undefined
-      ? this.batches.submission(steps)
-      : undefined);
+    const batch = steps !== undefined && phase.gated !== undefined ? this.batches.submission(steps) : undefined;
+    if (batch?.unsafeAfterTimeoutTrigger) {
+      this.fatal("0A000", "an extended batch runs another statement that can wait or change a savepoint after a timeout trigger; " +
+        "send the SET in its own batch, with its own Sync");
+      return;
+    }
+    const submission = query ?? batch;
+    const changes = steps?.filter((step): step is BatchChange => step.type !== "E") ?? [];
     const unit: QueryUnit = { state: "parked", changes, timeoutTrigger: submission?.timeoutTrigger ?? false };
     const send = () => {
       unit.state = "sent";
@@ -499,7 +508,13 @@ class RelayConnection {
    * at the server, and send none before `done` runs. `done` must pass `rest` to `onUpstreamData`.
    */
   private assertTimeouts(phase: RelayPhase, done: (rest: Buffer) => void): void {
-    phase.asserted = { held: [], done };
+    const asserted: NonNullable<RelayPhase["asserted"]> = { held: [], done };
+    phase.asserted = asserted;
+    if (phase.gated !== undefined) {
+      const pending = new Promise<void>((resolve) => { asserted.release = resolve; });
+      void this.binding.gates?.track(phase.gated.name + ": timeout assert", pending);
+    }
+    // A simple Query discards any unnamed statement and portal the client kept across Sync.
     phase.upstream.write(buildQuery(timeoutAssert(phase.serverMajor)));
   }
 
@@ -518,8 +533,9 @@ class RelayConnection {
         }
         if (span.type === "Z") {
           phase.status = readReadyForQuery(body);
-          const { held, done } = phase.asserted!;
+          const { held, done, release } = phase.asserted!;
           phase.asserted = undefined;
+          release?.();
           // The framer read the whole chunk. Start again at this message boundary.
           this.backend = new MessageFramer();
           done(Buffer.concat([...held, chunk.subarray(span.body.byteOffset + span.body.length - chunk.byteOffset)]));

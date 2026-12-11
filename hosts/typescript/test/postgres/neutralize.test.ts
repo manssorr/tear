@@ -41,6 +41,21 @@ describePostgres("PostgreSQL timeout neutralization (requires TEAR_POSTGRES)", (
     return client;
   }
 
+  async function openWire(url: string): Promise<Wire> {
+    const { port, username, password, pathname } = new URL(url);
+    const wire = await Wire.connect(Number(port));
+    try {
+      wire.send(buildStartupMessage([["user", username], ["database", pathname.slice(1)]]));
+      expect((await wire.next()).type).toBe("R");
+      wire.send(buildPasswordMessage(password));
+      expect((await readUnit(wire)).status).toBe("I");
+      return wire;
+    } catch (error) {
+      wire.destroy();
+      throw error;
+    }
+  }
+
   beforeAll(() => {
     host = postgresServer({
       gates: { onStuck: "fail", quietWindowMs: 0 },
@@ -126,6 +141,23 @@ describePostgres("PostgreSQL timeout neutralization (requires TEAR_POSTGRES)", (
     expect((await client.query("SELECT pg_sleep(0.3)")).rowCount).toBe(1);
   });
 
+  for (const [setting, inTransaction] of [
+    ["idle_in_transaction_session_timeout", true],
+    ["idle_session_timeout", false],
+  ] as const) {
+    // Catches: a lazy re-assert lets the idle timeout end the connection before the next unit
+    test(`keeps the connection alive after setting ${setting}`, async () => {
+      const client = await open((await host.trial()).url);
+      const errors: { message: string; code?: unknown }[] = [];
+      client.on("error", (error) => errors.push({ message: error.message, code: "code" in error ? error.code : undefined }));
+      if (inTransaction) await client.query("BEGIN");
+      await client.query(`SET ${inTransaction ? "LOCAL " : ""}${setting} = '50ms'`);
+      await Bun.sleep(300);
+      expect(errors).toEqual([]);
+      expect((await client.query("SELECT 1 AS value")).rows).toEqual([{ value: 1 }]);
+    });
+  }
+
   // Catches: RESET brings back the timeout from the role
   test("clears the role timeout again after RESET", async () => {
     const trial = await host.trial();
@@ -147,13 +179,8 @@ describePostgres("PostgreSQL timeout neutralization (requires TEAR_POSTGRES)", (
   test("recovers from a failing extended batch that set a timeout", async () => {
     const trial = await host.trial();
     const holder = await holdRow(trial);
-    const { port, username, password, pathname } = new URL(trial.url);
-    const wire = await Wire.connect(Number(port));
+    const wire = await openWire(trial.url);
     try {
-      wire.send(buildStartupMessage([["user", username], ["database", pathname.slice(1)]]));
-      expect((await wire.next()).type).toBe("R");
-      wire.send(buildPasswordMessage(password));
-      expect((await readUnit(wire)).status).toBe("I");
       wire.send(buildQuery("BEGIN"));
       expect((await readUnit(wire)).status).toBe("T");
       wire.send(buildQuery("SAVEPOINT a"));
@@ -180,6 +207,36 @@ describePostgres("PostgreSQL timeout neutralization (requires TEAR_POSTGRES)", (
       wire.destroy();
     }
   });
+
+  for (const sql of [LOCK_ROW, "SAVEPOINT a", "RELEASE a", "ROLLBACK WORK TO SAVEPOINT a"]) {
+    // Catches: a later Execute can wait or change a savepoint before the assert runs
+    test(`refuses an extended SET LOCAL followed by ${sql}`, async () => {
+      const wire = await openWire((await host.trial()).url);
+      try {
+        wire.send(buildQuery("BEGIN"));
+        expect((await readUnit(wire)).status).toBe("T");
+        wire.send(buildQuery("SAVEPOINT a"));
+        expect((await readUnit(wire)).status).toBe("T");
+        wire.send(Buffer.concat([
+          buildParse("set_timeout", "SET LOCAL lock_timeout = '50ms'"),
+          buildBind("", "set_timeout"),
+          buildExecute(""),
+          buildParse("later", sql),
+          buildBind("", "later"),
+          buildExecute(""),
+          buildSync(),
+        ]));
+        const { type, body } = await wire.next();
+        expect(type).toBe("E");
+        const fields = new Map(readErrorResponse(body).map(({ type, value }) => [type, value]));
+        expect([fields.get("S"), fields.get("C")]).toEqual(["FATAL", "0A000"]);
+        expect(fields.get("M")).toMatch(/^tear: .*send the SET in its own batch.*Sync/);
+        expect(await wire.nextOrClose()).toBeNull();
+      } finally {
+        wire.destroy();
+      }
+    });
+  }
 
   // Catches: two simple statements run with no space for the assert between them
   test("refuses a simple Query with a trigger and a second statement", async () => {

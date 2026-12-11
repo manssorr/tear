@@ -211,13 +211,13 @@ async function heldAssert(
 
 describe("PostgreSQL session-start assert on the wire", () => {
   const SETS = [
-    "SET lock_timeout = 0",
     "SET statement_timeout = 0",
+    "SET lock_timeout = 0",
     "SET idle_in_transaction_session_timeout = 0",
     "SET idle_session_timeout = 0",
   ];
 
-  // Catches: the client is ready before the assert ended, or the wrong settings for the server version
+  // Catches: the client is ready too early, the settings are wrong, or statement_timeout is not first
   for (const [version, sets] of [
     ["16.9 (Debian 16.9-1)", SETS],
     ["17.0", [...SETS, "SET transaction_timeout = 0"]],
