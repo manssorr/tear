@@ -56,15 +56,21 @@ describePostgres("owned PostgreSQL server (requires TEAR_POSTGRES)", () => {
     return binary;
   }
 
-  function standInPostgres(beforeListen: readonly string[] = []): string {
+  function standInPostgres(beforeListen: readonly string[] = [], beforeReply: readonly string[] = []): string {
     const postmaster = path.join(root, "postmaster.ts");
     writeFileSync(postmaster, [
-      "import { writeFileSync } from 'node:fs';",
+      "import { appendFileSync, existsSync, writeFileSync } from 'node:fs';",
       "import path from 'node:path';",
+      "import * as pg from " + JSON.stringify(new URL("../src/db/postgres/protocol.ts", import.meta.url).href) + ";",
       "const data = Bun.argv[2];",
       ...beforeListen,
       "const socket = path.join(path.dirname(data), '.s.PGSQL.5432');",
-      "Bun.listen({ unix: socket, socket: { data() {} } });",
+      "function reply(socket, bytes) {",
+      "  if (bytes[0] !== 0) return;", // Only a startup packet starts with a zero byte.
+      ...beforeReply,
+      "  socket.write(Buffer.concat([pg.buildAuthenticationOk(), pg.buildReadyForQuery('I')]));",
+      "}",
+      "Bun.listen({ unix: socket, socket: { data: reply } });",
       "writeFileSync(path.join(data, 'postmaster.pid'), [process.pid, '', '', '', '', '', '', 'ready'].join('\\n'));",
     ].join("\n"));
     fakeBinary("initdb", 'mkdir -m 700 "$2"');
@@ -92,6 +98,35 @@ describePostgres("owned PostgreSQL server (requires TEAR_POSTGRES)", () => {
     expect(settings.split("\n").filter((line) => line.startsWith("listen_addresses"))).toEqual(["listen_addresses = ''"]);
     const pidFile = readFileSync(path.join(directory, "data", "postmaster.pid"), "utf8").split("\n");
     expect(pidFile[5]).toBe(""); // Line 6 records the effective TCP listen address.
+  });
+
+  // Catches: ready means only that the socket and the PID file exist, or one refused handshake fails the start
+  test("is ready only when a startup handshake completes", async () => {
+    const release = path.join(root, "release");
+    const refused = path.join(root, "refused");
+    const binary = standInPostgres([], [
+      "if (!existsSync(" + JSON.stringify(release) + ")) {",
+      "  appendFileSync(" + JSON.stringify(refused) + ", 'x');",
+      "  socket.write(pg.buildErrorResponse({ severity: 'FATAL', code: '57P03', message: 'starting up' }));",
+      "  socket.end();",
+      "  return;",
+      "}",
+    ]);
+    let ready = false;
+    const starting = start(makeServer({ binary })).then(() => {
+      ready = true;
+    });
+    try {
+      await waitUntil(
+        () => existsSync(refused) && statSync(refused).size >= 2,
+        "start did not try the handshake again",
+      );
+      expect(ready).toBe(false);
+    } finally {
+      writeFileSync(release, "");
+      await starting;
+    }
+    expect(ready).toBe(true);
   });
 
   // Catches: stop returns while postgres still runs

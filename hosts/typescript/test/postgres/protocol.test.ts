@@ -213,3 +213,25 @@ test("ErrorResponse rewrite changes C and M and preserves every other wire byte"
   expect(original).toEqual(hex(fields));
   expect(() => pg.readErrorResponse(hex("4d00"))).toThrow(pg.ProtocolError);
 });
+
+test("query result messages match their documented wire layouts", () => {
+  // Catches: reading a NULL column length as an empty value, or a field block of the wrong width.
+  const field = (name: string) => name + "00 00000000 0000 00000019 ffff ffffffff 0000 ";
+  expect(pg.readRowDescription(hex("0002" + field("61") + field("c3a9")))).toEqual(["a", "é"]);
+  expect(pg.readDataRow(hex("0003 00000001 31 ffffffff 00000000"))).toEqual(["1", null, ""]);
+  expect(pg.readCommandComplete(hex("53454c454354203100"))).toBe("SELECT 1");
+  expect(pg.readAuthentication(hex("00000000"))).toBe(0);
+  expect(pg.readAuthentication(hex("00000005 01020304"))).toBe(5);
+});
+
+test("truncated or oversized query result messages raise ProtocolError", () => {
+  // Catches: a short body read as a shorter value, or a raw RangeError that escapes the codec.
+  for (const body of ["", "0001", "0001 00000002 31", "0001 fffffffe", "0001 00000001 31 00"]) {
+    expect(() => pg.readDataRow(hex(body))).toThrow(pg.ProtocolError);
+  }
+  for (const body of ["", "0001 6100", "0001 61", "0000 00"]) {
+    expect(() => pg.readRowDescription(hex(body))).toThrow(pg.ProtocolError);
+  }
+  expect(() => pg.readCommandComplete(hex("53"))).toThrow(pg.ProtocolError);
+  expect(() => pg.readAuthentication(hex("0000"))).toThrow(pg.ProtocolError);
+});

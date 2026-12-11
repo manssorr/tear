@@ -250,6 +250,54 @@ export function readReadyForQuery(body: Buffer): TransactionStatus {
   return status;
 }
 
+/** The authentication request code: 0 is AuthenticationOk. Method data stays unread. */
+export function readAuthentication(body: Buffer): number {
+  if (body.length < 4) throw new ProtocolError("invalid Authentication length");
+  return body.readInt32BE(0);
+}
+
+// Table OID, column number, type OID, type size, type modifier and format code.
+const FIELD_BYTES = 18;
+
+/** Reads the column names of a RowDescription. */
+export function readRowDescription(body: Buffer): string[] {
+  if (body.length < 2) throw new ProtocolError("invalid RowDescription length");
+  const names: string[] = [];
+  let offset = 2;
+  for (let left = body.readUInt16BE(0); left > 0; left--) {
+    const name = readCString(body, offset);
+    names.push(name.value);
+    offset = name.end + FIELD_BYTES;
+  }
+  requireSize(body, offset, "RowDescription");
+  return names;
+}
+
+/** Reads a text-format DataRow. NULL is null. */
+export function readDataRow(body: Buffer): (string | null)[] {
+  if (body.length < 2) throw new ProtocolError("invalid DataRow length");
+  const values: (string | null)[] = [];
+  let offset = 2;
+  for (let left = body.readUInt16BE(0); left > 0; left--) {
+    if (offset + 4 > body.length) throw new ProtocolError("truncated DataRow");
+    const length = body.readInt32BE(offset);
+    offset += 4;
+    if (length === -1) {
+      values.push(null);
+      continue;
+    }
+    if (length < 0 || offset + length > body.length) throw new ProtocolError("invalid DataRow value length");
+    values.push(body.toString("utf8", offset, offset + length));
+    offset += length;
+  }
+  requireSize(body, offset, "DataRow");
+  return values;
+}
+
+export function readCommandComplete(body: Buffer): string {
+  return readFinalCString(body, "CommandComplete");
+}
+
 export function buildReadyForQuery(status: TransactionStatus): Buffer {
   return buildMessage("Z", [Buffer.from(status, "ascii")]);
 }
