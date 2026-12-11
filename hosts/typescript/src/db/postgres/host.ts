@@ -14,6 +14,7 @@ import { DbGates, defaultIoDeadlineMs, type DbGatesOptions } from "../gates.ts";
 import { connectPostgres, type PostgresClient, type PostgresResult } from "./client.ts";
 import { scopedLockProbe, type ScopedLockProbe } from "./probe.ts";
 import { PostgresProxyListener } from "./proxy.ts";
+import { postgresDialect } from "./sql.ts";
 import { checkPostgresArgs, POSTGRES_TEMPLATE_DATABASE, PostgresServer, type PostgresServerTarget } from "./server.ts";
 
 /** What the setup callback is given: an ungated way into the template database. */
@@ -126,7 +127,7 @@ export class PostgresHost {
     await running.template.endTrial();
 
     const gatesOptions = { ...this.options.gates, ...options.gates };
-    const gates = new DbGates(gatesOptions);
+    const gates = new DbGates({ ...gatesOptions, dialect: postgresDialect });
     const deadlineMs = gatesOptions.ioDeadlineMs ?? defaultIoDeadlineMs(process.env);
     const probe = scopedLockProbe({
       socketPath: running.target.socketPath,
@@ -134,7 +135,7 @@ export class PostgresHost {
       cancelDeadlineMs: deadlineMs,
       onOutcomeUnknown: (serverId) => running.gated.retire(serverId),
     });
-    running.gated.beginTrial({ probe });
+    running.gated.beginTrial({ gates, probe });
     running.admin.beginTrial();
 
     const generation = ++this.generation;

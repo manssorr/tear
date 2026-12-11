@@ -12,7 +12,7 @@ export class Wire {
   private readonly chunks: AsyncIterator<Buffer>;
   private pending: Buffer = Buffer.alloc(0);
 
-  private constructor(socket: net.Socket) {
+  constructor(socket: net.Socket) {
     this.socket = socket;
     this.chunks = socket[Symbol.asyncIterator]();
   }
@@ -23,6 +23,14 @@ export class Wire {
     socket.setNoDelay(true);
     socket.setTimeout(2_500, () => socket.destroy(new Error("Wire: socket timed out")));
     return new Wire(socket);
+  }
+
+  async startup(): Promise<Buffer> {
+    const header = await this.read(4);
+    if (header === null) throw new Error("Wire: closed before startup packet");
+    const body = await this.read(header.readUInt32BE(0) - 4);
+    if (body === null) throw new Error("Wire: closed inside startup packet");
+    return Buffer.concat([header, body]);
   }
 
   send(packet: Buffer): void {
