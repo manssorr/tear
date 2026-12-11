@@ -15,6 +15,7 @@ import {
   buildReadyForQuery,
   buildStartupMessage,
   readErrorResponse,
+  readParameterStatus,
   readQuery,
 } from "../../src/db/postgres/protocol.ts";
 import { PostgresProxyListener } from "../../src/db/postgres/proxy.ts";
@@ -147,11 +148,17 @@ describePostgres("PostgreSQL session start (requires TEAR_POSTGRES)", () => {
 });
 
 /** A server that completes the upstream startup and leaves the assert for the test to answer. */
-async function heldAssert(serverVersion: string) {
+async function heldAssert(
+  serverVersion: string,
+  options: { readonly startupDeadlineMs?: number; readonly admitted?: Promise<void> } = {},
+) {
   const directory = mkdtempSync("/tmp/tear-pg25-");
   const sockets: net.Socket[] = [];
   let asked!: (query: { readonly sql: string; readonly reply: (message: Buffer) => void }) => void;
   const assert = new Promise<Parameters<typeof asked>[0]>((resolve) => (asked = resolve));
+  /** Resolves when the proxy asks the probe to watch the backend: the assert ended by then. */
+  let tracking!: () => void;
+  const tracked = new Promise<void>((resolve) => (tracking = resolve));
   const upstream = net.createServer((socket) => {
     sockets.push(socket);
     socket.once("data", () => {
@@ -169,9 +176,19 @@ async function heldAssert(serverVersion: string) {
   const socketPath = join(directory, ".s.PGSQL.5432");
   upstream.listen(socketPath);
   await once(upstream, "listening");
-  const proxy = new PostgresProxyListener({ socketPath, user: "app", database: "app", password: "secret" });
+  const proxy = new PostgresProxyListener({
+    socketPath,
+    user: "app",
+    database: "app",
+    password: "secret",
+    startupDeadlineMs: options.startupDeadlineMs,
+  });
   const gates = new DbGates();
-  proxy.beginTrial({ gates, probe: { async track() {}, async untrack() {}, close() {} } as never });
+  const track = () => {
+    tracking();
+    return options.admitted ?? Promise.resolve();
+  };
+  proxy.beginTrial({ gates, probe: { track, async untrack() {}, close() {} } as never });
   const wire = await Wire.connect(await proxy.listen());
   wire.send(buildStartupMessage([["user", "app"], ["database", "app"]]));
   await wire.next();
@@ -180,6 +197,7 @@ async function heldAssert(serverVersion: string) {
   return {
     wire,
     assert,
+    tracked,
     async close() {
       wire.destroy();
       await proxy.close();
@@ -234,6 +252,88 @@ describe("PostgreSQL session-start assert on the wire", () => {
       const fields = new Map(readErrorResponse(body).map(({ type, value }) => [type, value]));
       expect([fields.get("S"), fields.get("C")]).toEqual(["FATAL", "08006"]);
       expect(fields.get("M")).toMatch(/^tear: .*unrecognized parameter.*42704/);
+      expect(await wire.nextOrClose()).toBeNull();
+    } finally {
+      await close();
+    }
+  });
+});
+
+// A ParameterStatus can arrive at any time. The proxy drops the reply of its own Query, and nothing else.
+describe("PostgreSQL messages around the session-start assert", () => {
+  const status = (zone: string) => buildParameterStatus("TimeZone", zone);
+
+  async function startupTypes(wire: Wire): Promise<string[]> {
+    const types: string[] = [];
+    for (let i = 0; i < 4; i++) types.push((await wire.next()).type);
+    return types;
+  }
+
+  async function nextZone(wire: Wire): Promise<readonly [string, string]> {
+    const { type, body } = await wire.next();
+    expect(type).toBe("S");
+    return readParameterStatus(body);
+  }
+
+  // Catches: the bytes after the assert's ReadyForQuery in the same read are dropped
+  test("delivers a status that came with the assert's ReadyForQuery", async () => {
+    const { wire, assert, close } = await heldAssert("16.9");
+    try {
+      (await assert).reply(Buffer.concat([buildReadyForQuery("I"), status("Europe/Paris")]));
+      expect(await startupTypes(wire)).toEqual(["R", "S", "K", "Z"]);
+      expect(await nextZone(wire)).toEqual(["TimeZone", "Europe/Paris"]);
+    } finally {
+      await close();
+    }
+  });
+
+  // Catches: the proxy stays in the assert after its ReadyForQuery and drops a later status
+  test("delivers a status that came in a later read", async () => {
+    const { wire, assert, close } = await heldAssert("16.9");
+    try {
+      const { reply } = await assert;
+      reply(buildReadyForQuery("I"));
+      expect(await startupTypes(wire)).toEqual(["R", "S", "K", "Z"]);
+      reply(status("Europe/Paris"));
+      expect(await nextZone(wire)).toEqual(["TimeZone", "Europe/Paris"]);
+    } finally {
+      await close();
+    }
+  });
+
+  // Catches: a status before the ReadyForQuery is dropped, a split one is cut, or later data overtakes
+  test("keeps each status and their order while the probe registers the backend", async () => {
+    let admit!: () => void;
+    const admitted = new Promise<void>((resolve) => (admit = resolve));
+    const { wire, assert, tracked, close } = await heldAssert("16.9", { admitted });
+    try {
+      const { reply } = await assert;
+      const split = status("Africa/Cairo");
+      reply(Buffer.concat([status("Asia/Tokyo"), buildReadyForQuery("I"), split.subarray(0, 8)]));
+      await tracked;
+      reply(Buffer.concat([split.subarray(8), status("Europe/Paris")]));
+      await Bun.sleep(30);
+      admit();
+      expect(await startupTypes(wire)).toEqual(["R", "S", "K", "Z"]);
+      for (const zone of ["Asia/Tokyo", "Africa/Cairo", "Europe/Paris"]) {
+        expect(await nextZone(wire)).toEqual(["TimeZone", zone]);
+      }
+    } finally {
+      admit();
+      await close();
+    }
+  });
+
+  // Catches: the startup deadline ends before the assert, so an unanswered SET holds the client
+  test("ends a startup whose assert the server never answers", async () => {
+    const { wire, assert, close } = await heldAssert("16.9", { startupDeadlineMs: 300 });
+    try {
+      await assert;
+      const { type, body } = await wire.next();
+      expect(type).toBe("E");
+      const fields = new Map(readErrorResponse(body).map(({ type, value }) => [type, value]));
+      expect([fields.get("S"), fields.get("C")]).toEqual(["FATAL", "08006"]);
+      expect(fields.get("M")).toBe("tear: the startup did not complete in 300 ms");
       expect(await wire.nextOrClose()).toBeNull();
     } finally {
       await close();

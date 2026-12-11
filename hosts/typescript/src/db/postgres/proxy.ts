@@ -147,8 +147,13 @@ interface RelayPhase {
   status: TransactionStatus;
   ready: boolean;
   readonly serverMajor: number;
-  /** What runs when the proxy's own assert ends. Set while the assert is at the server. */
-  asserted?: () => void;
+  /** The proxy's own assert. Set while it is at the server. */
+  asserted?: {
+    /** The messages that are not part of its reply, for the client. */
+    readonly held: Buffer[];
+    /** Gets the server's bytes that the client did not get, as they arrived. */
+    readonly done: (rest: Buffer) => void;
+  };
   unit?: QueryUnit;
   gated?: GatedConnection;
 }
@@ -163,7 +168,7 @@ type Phase =
 class RelayConnection {
   private phase: Phase = { kind: "startup", bytes: Buffer.alloc(0) };
   private readonly frontend = new MessageFramer();
-  private readonly backend = new MessageFramer();
+  private backend = new MessageFramer();
   private readonly frontendMessage = new WholeMessage();
   private readonly backendMessage = new WholeMessage();
   private readonly queued: QueuedUnit[] = [];
@@ -436,14 +441,14 @@ class RelayConnection {
 
   /**
    * Sends the proxy's own `Query` that sets each watched timeout to 0. Call it only when no unit is
-   * at the server, and send none before `done` runs.
+   * at the server, and send none before `done` runs. `done` must pass `rest` to `onUpstreamData`.
    */
-  private assertTimeouts(phase: RelayPhase, done: () => void): void {
-    phase.asserted = done;
+  private assertTimeouts(phase: RelayPhase, done: (rest: Buffer) => void): void {
+    phase.asserted = { held: [], done };
     phase.upstream.write(buildQuery(timeoutAssert(phase.serverMajor)));
   }
 
-  /** The replies to the assert. The client gets none of them. */
+  /** The reply to the assert. The client gets none of it. */
   private onAssertReply(phase: RelayPhase, chunk: Buffer): void {
     try {
       for (const span of this.backend.push(chunk)) {
@@ -458,10 +463,15 @@ class RelayConnection {
         }
         if (span.type === "Z") {
           phase.status = readReadyForQuery(body);
-          const done = phase.asserted;
+          const { held, done } = phase.asserted!;
           phase.asserted = undefined;
-          done?.();
+          // The framer read the whole chunk. Start again at this message boundary.
+          this.backend = new MessageFramer();
+          done(Buffer.concat([...held, chunk.subarray(span.body.byteOffset + span.body.length - chunk.byteOffset)]));
+          return;
         }
+        // A ParameterStatus or a notice can arrive at any time.
+        if (span.type !== "C") phase.asserted!.held.push(message);
       }
     } catch {
       this.fatal("08006", "could not read the reply to the session timeout assert");
@@ -470,10 +480,10 @@ class RelayConnection {
 
   /** Between the upstream startup and the client's `ReadyForQuery`: the assert, then the probe. */
   private startSession(phase: RelayPhase, writes: Buffer[]): void {
-    const admit = () => {
+    const admit = (rest: Buffer = Buffer.alloc(0)) => {
       raw.clearTimeout(this.startupDeadline);
       if (this.binding.probe === undefined) this.deliver(writes, false);
-      else this.register(writes);
+      else this.register(writes, rest);
     };
     // Only the gated listener has gates. Admin and setup sessions keep the server's settings.
     if (this.binding.gates === undefined) admit();
@@ -535,7 +545,7 @@ class RelayConnection {
   }
 
   /** Holds the first ReadyForQuery, and each queued unit, until the probe watches the backend. */
-  private register(writes: Buffer[]): void {
+  private register(writes: Buffer[], rest: Buffer): void {
     const phase = this.phase;
     const { binding } = this;
     if (phase.kind !== "relay" || binding.probe === undefined) return;
@@ -550,6 +560,8 @@ class RelayConnection {
       phase.ready = true;
       phase.upstream.resume();
       this.deliver(writes, false);
+      // Before the stream gives new data: what the server sent behind the assert's reply.
+      this.onUpstreamData(rest);
     }).catch(() => this.fatal("08006", "could not register the backend for lock waits"));
   }
 
