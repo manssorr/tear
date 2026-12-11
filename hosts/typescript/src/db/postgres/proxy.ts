@@ -1,0 +1,417 @@
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import net from "node:net";
+import {
+  MessageFramer,
+  ProtocolError,
+  buildAuthenticationCleartextPassword,
+  buildBackendKeyData,
+  buildErrorResponse,
+  buildNegotiateProtocolVersion,
+  buildStartupMessage,
+  readAuthentication,
+  readBackendKeyData,
+  readErrorResponse,
+  readPasswordMessage,
+  readReadyForQuery,
+  readStartupPacket,
+  type BackendKey,
+  type MessageSpan,
+  type StartupParameter,
+  type TransactionStatus,
+} from "./protocol.ts";
+
+const SYNTHETIC_PID_BASE = 2 ** 30;
+const REFUSE_ENCRYPTION = Buffer.from("N");
+const WATCHED_TIMEOUTS = new Set([
+  "lock_timeout",
+  "statement_timeout",
+  "idle_in_transaction_session_timeout",
+  "idle_session_timeout",
+  "transaction_timeout",
+]);
+
+function watchedTimeout(name: string): boolean {
+  return WATCHED_TIMEOUTS.has(name.toLowerCase().replaceAll("-", "_"));
+}
+
+// PostgreSQL splits options on ASCII whitespace and uses backslash to escape the next
+// byte. Keep the original spelling of options that survive so escaped values stay intact.
+function stripTimeoutOptions(options: string): string {
+  const tokens = options.match(/(?:\\[\s\S]?|[^\\ \t\r\n\f\v])+/g) ?? [];
+  const unescape = (token: string) => token.replace(/\\([\s\S])/g, "$1");
+  const kept: string[] = [];
+
+  for (let i = 0; i < tokens.length; i++) {
+    const flag = unescape(tokens[i]);
+    const next = flag === "-c" && i + 1 < tokens.length ? tokens[i + 1] : undefined;
+    const assignment = next !== undefined ? unescape(next)
+      : flag.startsWith("-c") || flag.startsWith("--") ? flag.slice(2)
+      : "";
+    const equals = assignment.indexOf("=");
+    if (equals === -1 || !watchedTimeout(assignment.slice(0, equals))) {
+      kept.push(tokens[i]);
+      if (next !== undefined) kept.push(next);
+    }
+    if (next !== undefined) i++;
+  }
+
+  return kept.join(" ");
+}
+
+function upstreamParameters(parameters: readonly StartupParameter[]): StartupParameter[] {
+  const forwarded: StartupParameter[] = [];
+  for (const [name, value] of parameters) {
+    if (name.startsWith("_pq_.") || watchedTimeout(name)) continue;
+    if (name === "options") {
+      const options = stripTimeoutOptions(value);
+      if (options !== "") forwarded.push([name, options]);
+    } else {
+      forwarded.push([name, value]);
+    }
+  }
+  return forwarded;
+}
+
+function digest(password: string): Buffer {
+  return createHash("sha256").update(password).digest();
+}
+
+/** Collects only the messages whose contents the relay needs before it forwards them. */
+class WholeMessage {
+  private parts: Buffer[] = [];
+
+  push(span: MessageSpan): Buffer | undefined {
+    if (span.header !== undefined) this.parts.push(span.header);
+    if (span.body.length > 0) this.parts.push(span.body);
+    if (!span.end) return undefined;
+    const message = Buffer.concat(this.parts, span.length + 1);
+    this.parts = [];
+    return message;
+  }
+}
+
+export interface PostgresProxyOptions {
+  readonly socketPath: string;
+  readonly user: string;
+  readonly database: string;
+  readonly password: string;
+}
+
+type Phase =
+  | { kind: "startup"; bytes: Buffer }
+  | { kind: "password"; packet: Buffer }
+  | { kind: "upstream-startup"; upstream: net.Socket; realKey?: BackendKey }
+  | { kind: "relay"; upstream: net.Socket; realKey: BackendKey; status: TransactionStatus; inFlight: boolean }
+  | { kind: "closed" };
+
+class RelayConnection {
+  private phase: Phase = { kind: "startup", bytes: Buffer.alloc(0) };
+  private readonly frontend = new MessageFramer();
+  private readonly backend = new MessageFramer();
+  private readonly frontendMessage = new WholeMessage();
+  private readonly backendMessage = new WholeMessage();
+  private readonly queued: Buffer[] = [];
+  private readonly client: net.Socket;
+  private readonly options: PostgresProxyOptions;
+  private readonly passwordDigest: Buffer;
+  private readonly syntheticPid: number;
+
+  constructor(
+    client: net.Socket,
+    options: PostgresProxyOptions,
+    passwordDigest: Buffer,
+    syntheticPid: number,
+  ) {
+    this.client = client;
+    this.options = options;
+    this.passwordDigest = passwordDigest;
+    this.syntheticPid = syntheticPid;
+    this.client.setNoDelay(true);
+    this.client.on("data", (chunk: Buffer) => this.onClientData(chunk));
+    this.client.on("drain", () => this.upstream()?.resume());
+    this.client.on("end", () => this.destroy());
+    this.client.on("error", () => this.destroy());
+    this.client.on("close", () => this.destroy());
+  }
+
+  destroy(): void {
+    this.stopUpstream();
+    this.client.destroy();
+  }
+
+  private upstream(): net.Socket | undefined {
+    const phase = this.phase;
+    if (phase.kind === "upstream-startup" || phase.kind === "relay") return phase.upstream;
+    return undefined;
+  }
+
+  private stopUpstream(): void {
+    const upstream = this.upstream();
+    this.phase = { kind: "closed" };
+    this.queued.length = 0;
+    upstream?.destroy();
+  }
+
+  /** Finish pending writes to the client, then close both halves of its socket. */
+  private finish(): void {
+    if (this.phase.kind === "closed") return;
+    this.stopUpstream();
+    this.client.end(() => this.client.destroy());
+  }
+
+  private fatal(code: string, message: string): void {
+    if (this.phase.kind === "closed") return;
+    this.client.write(buildErrorResponse({ severity: "FATAL", code, message: "tear: " + message }));
+    this.finish();
+  }
+
+  private onClientData(chunk: Buffer): void {
+    try {
+      if (this.phase.kind === "startup") {
+        const remainder = this.readStartup(chunk);
+        if (remainder === undefined) return;
+        chunk = remainder;
+      }
+      if (this.phase.kind === "closed") return;
+      for (const span of this.frontend.push(chunk)) {
+        this.onFrontendSpan(span);
+        if (this.client.writableEnded) return;
+      }
+    } catch (error) {
+      // A framer can accept later chunks after a ProtocolError. Never reuse it.
+      if (error instanceof ProtocolError) this.fatal("08P01", error.message);
+      else this.destroy();
+    }
+  }
+
+  private readStartup(chunk: Buffer): Buffer | undefined {
+    const phase = this.phase;
+    if (phase.kind !== "startup") return;
+    let bytes = Buffer.concat([phase.bytes, chunk]);
+
+    for (;;) {
+      const result = readStartupPacket(bytes);
+      if (result === undefined) {
+        phase.bytes = bytes;
+        return;
+      }
+      const { packet, end } = result;
+      bytes = bytes.subarray(end);
+      if (packet.kind === "SSLRequest" || packet.kind === "GSSENCRequest") {
+        this.client.write(REFUSE_ENCRYPTION);
+        continue;
+      }
+      if (packet.kind !== "StartupMessage" || packet.major !== 3) {
+        this.fatal("0A000", "unsupported PostgreSQL startup packet");
+        return;
+      }
+
+      const { parameters } = packet;
+      const values = new Map(parameters);
+      if (values.has("replication")) {
+        this.fatal("0A000", "replication is not supported");
+        return;
+      }
+      if ((values.get("database") || values.get("user")) !== this.options.database) {
+        this.fatal("3D000", "this listener accepts only database " + this.options.database);
+        return;
+      }
+      if (values.get("user") !== this.options.user) {
+        this.fatal("28000", "this listener accepts only role " + this.options.user);
+        return;
+      }
+
+      const reserved = parameters.map(([name]) => name).filter((name) => name.startsWith("_pq_."));
+      if (packet.minor > 0 || reserved.length > 0) {
+        this.client.write(buildNegotiateProtocolVersion(0, reserved));
+      }
+      this.phase = { kind: "password", packet: buildStartupMessage(upstreamParameters(parameters)) };
+      this.client.write(buildAuthenticationCleartextPassword());
+      return bytes;
+    }
+  }
+
+  private onFrontendSpan(span: MessageSpan): void {
+    const phase = this.phase;
+    if (phase.kind === "password") {
+      if (span.type !== "p") throw new ProtocolError("expected PasswordMessage");
+      const message = this.frontendMessage.push(span);
+      if (message === undefined) return;
+      const supplied = readPasswordMessage(message.subarray(5));
+      // Both inputs have the same fixed size regardless of the password lengths.
+      if (!timingSafeEqual(this.passwordDigest, digest(supplied))) {
+        this.fatal("28P01", "password authentication failed");
+        return;
+      }
+      this.openUpstream(phase.packet);
+      return;
+    }
+
+    if (phase.kind !== "upstream-startup" && phase.kind !== "relay") return;
+    switch (span.type) {
+      case "X":
+        if (span.length !== 4) throw new ProtocolError("invalid Terminate length");
+        this.finish();
+        break;
+      case "Q": {
+        const message = this.frontendMessage.push(span);
+        if (message === undefined) break;
+        this.queued.push(message);
+        this.sendNext();
+        break;
+      }
+      default:
+        this.fatal("0A000", "only simple Query and Terminate messages are supported");
+    }
+  }
+
+  private openUpstream(packet: Buffer): void {
+    const upstream = net.connect({ path: this.options.socketPath });
+    this.phase = { kind: "upstream-startup", upstream };
+    upstream.once("connect", () => upstream.write(packet));
+    upstream.on("data", (chunk: Buffer) => this.onUpstreamData(chunk));
+    upstream.on("error", () => {
+      if (this.phase.kind === "upstream-startup") this.fatal("08006", "could not connect to the owned server");
+      else this.finish();
+    });
+    upstream.on("close", () => this.finish());
+  }
+
+  private sendNext(): void {
+    const phase = this.phase;
+    if (phase.kind !== "relay" || phase.inFlight) return;
+    const query = this.queued.shift();
+    if (query === undefined) return;
+    phase.inFlight = true;
+    phase.upstream.write(query);
+  }
+
+  private onUpstreamData(chunk: Buffer): void {
+    if (this.phase.kind === "closed") return;
+    const writes: Buffer[] = [];
+    let close = false;
+    try {
+      for (const span of this.backend.push(chunk)) {
+        switch (span.type) {
+          case "G":
+          case "H":
+          case "W":
+            writes.push(buildErrorResponse({ severity: "FATAL", code: "0A000", message: "tear: COPY is not supported" }));
+            close = true;
+            break;
+          case "R":
+          case "K":
+          case "Z":
+          case "E": {
+            const message = this.backendMessage.push(span);
+            if (message === undefined) break;
+            const reply = this.inspectReply(span.type, message);
+            writes.push(reply.message);
+            close = reply.fatal;
+            break;
+          }
+          default:
+            if (span.header !== undefined) writes.push(span.header);
+            if (span.body.length > 0) writes.push(span.body);
+        }
+        if (close) break;
+      }
+    } catch {
+      // The upstream stream might already end in a partial frame. Close without injecting bytes.
+      close = true;
+    }
+    // Coalesce at most one read's spans, not a result. Forward large bodies in pieces.
+    if (writes.length > 0) {
+      const bytes = writes.length === 1 ? writes[0] : Buffer.concat(writes);
+      if (!this.client.write(bytes)) this.upstream()?.pause();
+    }
+    if (close) this.finish();
+    else this.sendNext();
+  }
+
+  private inspectReply(type: string, message: Buffer): { message: Buffer; fatal: boolean } {
+    const phase = this.phase;
+    const body = message.subarray(5);
+    switch (type) {
+      case "R":
+        if (phase.kind !== "upstream-startup" || readAuthentication(body) !== 0) {
+          return {
+            message: buildErrorResponse({ severity: "FATAL", code: "08006", message: "tear: the owned server must use trust authentication" }),
+            fatal: true,
+          };
+        }
+        break;
+      case "K":
+        if (phase.kind !== "upstream-startup") throw new ProtocolError("unexpected BackendKeyData");
+        phase.realKey = readBackendKeyData(body);
+        message = buildBackendKeyData({ processId: this.syntheticPid, secret: randomBytes(4).readInt32BE() });
+        break;
+      case "Z": {
+        const status = readReadyForQuery(body);
+        if (phase.kind === "upstream-startup" && phase.realKey !== undefined) {
+          this.phase = { kind: "relay", upstream: phase.upstream, realKey: phase.realKey, status, inFlight: false };
+        } else if (phase.kind === "relay") {
+          phase.status = status;
+          phase.inFlight = false;
+        } else {
+          throw new ProtocolError("ReadyForQuery without BackendKeyData");
+        }
+        break;
+      }
+      case "E": {
+        const fields = readErrorResponse(body);
+        const severity = fields.find(({ type }) => type === "V") ?? fields.find(({ type }) => type === "S");
+        return { message, fatal: severity?.value === "FATAL" || severity?.value === "PANIC" };
+      }
+    }
+    return { message, fatal: false };
+  }
+}
+
+/** A loopback listener for one database and one role on the owned server. */
+export class PostgresProxyListener {
+  private readonly server: net.Server;
+  private readonly connections = new Set<RelayConnection>();
+  private nextPid = SYNTHETIC_PID_BASE;
+  private listening: Promise<number> | undefined;
+  private closing: Promise<void> | undefined;
+
+  constructor(options: PostgresProxyOptions) {
+    const passwordDigest = digest(options.password);
+    this.server = net.createServer({ allowHalfOpen: true }, (socket) => {
+      if (this.closing !== undefined || this.nextPid > 0x7fff_ffff) {
+        socket.destroy();
+        return;
+      }
+      const relay = new RelayConnection(socket, options, passwordDigest, this.nextPid++);
+      this.connections.add(relay);
+      socket.once("close", () => this.connections.delete(relay));
+    });
+  }
+
+  listen(): Promise<number> {
+    if (this.closing !== undefined) return Promise.reject(new Error("PostgresProxy: listener closed"));
+    return this.listening ??= new Promise<number>((resolve, reject) => {
+      this.server.once("error", reject);
+      this.server.listen(0, "127.0.0.1", () => {
+        this.server.off("error", reject);
+        const address = this.server.address();
+        if (address === null || typeof address === "string") {
+          reject(new Error("PostgresProxy: listener has no port"));
+        } else {
+          resolve(address.port);
+        }
+      });
+    });
+  }
+
+  close(): Promise<void> {
+    return this.closing ??= this.stop();
+  }
+
+  private async stop(): Promise<void> {
+    await this.listening?.catch(() => {});
+    for (const relay of this.connections) relay.destroy();
+    if (this.server.listening) await new Promise<void>((resolve) => this.server.close(() => resolve()));
+  }
+}
