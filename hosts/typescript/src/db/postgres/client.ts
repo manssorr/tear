@@ -66,12 +66,20 @@ export interface PostgresClient {
   close(): Promise<void>;
 }
 
+/** An unpaired surrogate has no UTF-8 form: the wire would carry U+FFFD in its place. */
+function requireWellFormed(text: string): void {
+  // With the u flag a surrogate pair is one code point, so only an unpaired one matches.
+  if (/\p{Surrogate}/u.test(text)) throw new Error("PostgresClient: cannot quote an unpaired UTF-16 surrogate");
+}
+
 export function quoteIdentifier(name: string): string {
+  requireWellFormed(name);
   return '"' + name.replaceAll('"', '""') + '"';
 }
 
 /** A backslash needs the E form, which reads the same under both standard_conforming_strings values. */
 export function quoteLiteral(value: string): string {
+  requireWellFormed(value);
   const quoted = "'" + value.replaceAll("'", "''") + "'";
   return value.includes("\\") ? " E" + quoted.replaceAll("\\", "\\\\") : quoted;
 }

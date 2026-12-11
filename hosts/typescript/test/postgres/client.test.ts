@@ -299,3 +299,14 @@ describe("PostgreSQL client against a stand-in peer", () => {
     await expect(connectPostgres({ ...options, socketPath: "/tmp/tear-pg15-none/sock" })).rejects.toThrow(/ENOENT/);
   });
 });
+
+// Catches: an unpaired surrogate goes to the server as U+FFFD, so the quoted text changes
+test.each([
+  ["quoteIdentifier", quoteIdentifier],
+  ["quoteLiteral", quoteLiteral],
+])("%s refuses an unpaired surrogate", (_, quote) => {
+  for (const value of ["a\ud800", "\udc00b", "\udc00\ud800"]) {
+    expect(() => quote(value)).toThrow(/unpaired UTF-16 surrogate/);
+  }
+  expect(quote("\u{1f600}")).toContain("\u{1f600}");
+});
