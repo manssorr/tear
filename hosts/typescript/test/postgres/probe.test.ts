@@ -9,6 +9,7 @@ import {
   trackedWaits,
   type ScopedLockProbe,
 } from "../../src/db/postgres/probe.ts";
+import { buildAuthenticationOk, buildReadyForQuery } from "../../src/db/postgres/protocol.ts";
 import { PostgresServer, type PostgresServerTarget } from "../../src/db/postgres/server.ts";
 
 const POSTGRES = process.env["TEAR_POSTGRES"];
@@ -232,6 +233,31 @@ describePostgres("PostgreSQL lock probe against an owned server (requires TEAR_P
     expect(await blocked).toBeNull();
   });
 
+  // Catches: a probe that finds waiters by wait_event_type, which a waiting backend drops while it
+  // wakes (its deadlock check, a signal), so the gates report one wait twice
+  test("keeps a waiter in every snapshot while the waiting backend wakes for other work", async () => {
+    const holder = await session();
+    const waiter = await session();
+    await probe.track(holder.pid);
+    await probe.track(waiter.pid);
+    await holder.client.query("BEGIN; " + LOCK_ROW);
+    const blocked = failureOf(waiter.client.query(LOCK_ROW));
+    await untilBlocked(waiter.pid);
+
+    // The signal wakes the waiter, which writes its memory use to the server log and waits again.
+    const missed: number[] = [];
+    for (let wake = 0; wake < 200; wake++) {
+      const woken = control.query("SELECT pg_log_backend_memory_contexts(" + waiter.pid + ")");
+      const snapshot = await probe.snapshot();
+      await woken;
+      if (!snapshot.waiting.has(waiter.pid)) missed.push(wake);
+    }
+    expect(missed).toEqual([]);
+
+    await holder.client.query("COMMIT");
+    expect(await blocked).toBeNull();
+  });
+
   // Catches: probe reports sessions it does not own
   test("gives an empty snapshot for a wait between sessions it does not track", async () => {
     const holder = await session();
@@ -394,10 +420,11 @@ describePostgres("PostgreSQL lock probe against an owned server (requires TEAR_P
   });
 
   // Catches: close() that leaves the monitor open, so the host process cannot exit
-  test("close ends the monitor after the operation in flight, and opens no other", async () => {
-    const pending = probe.snapshot();
+  test("close ends the monitor, refuses a snapshot that has not run, and opens no other", async () => {
+    await probe.snapshot();
+    const pending = failureOf(probe.snapshot());
     probe.close();
-    expect((await pending).waiting.size).toBe(0);
+    expect(String(await pending)).toContain("closed");
     await untilNoMonitor();
 
     await expect(probe.snapshot()).rejects.toThrow("closed");
@@ -516,7 +543,7 @@ describePostgres("PostgreSQL lock probe against an owned server (requires TEAR_P
     const relayed = scopedLockProbe({
       socketPath: relay.socketPath,
       user: target.user,
-      cancelDeadlineMs: 200,
+      ioDeadlineMs: 200,
       onOutcomeUnknown: (serverId) => unknown.push(serverId),
     });
     try {
@@ -541,4 +568,116 @@ describePostgres("PostgreSQL lock probe against an owned server (requires TEAR_P
       relay.close();
     }
   }, 10_000);
+});
+
+/** A monitor's server that stops answering: before the end of the startup, or at the first query. */
+async function stalledServer(stallsAt: "startup" | "query") {
+  const root = mkdtempSync(path.join(process.env["TMPDIR"] || "/tmp", "peer-"));
+  const socketPath = path.join(root, "pg.sock");
+  const sockets: net.Socket[] = [];
+  let ends = 0;
+  const listener = net.createServer((socket) => {
+    sockets.push(socket);
+    socket.on("error", () => {});
+    socket.on("close", () => ends++);
+    socket.once("data", () => {
+      if (stallsAt === "query") socket.write(Buffer.concat([buildAuthenticationOk(), buildReadyForQuery("I")]));
+      socket.resume();
+    });
+  });
+  await new Promise<void>((resolve) => listener.listen(socketPath, resolve));
+  return {
+    socketPath,
+    connections: () => sockets.length,
+    /** The connections that the probe let go of. */
+    ends: () => ends,
+    close() {
+      for (const socket of sockets) socket.destroy();
+      listener.close();
+      rmSync(root, { recursive: true, force: true });
+    },
+  };
+}
+
+async function until(condition: () => boolean): Promise<void> {
+  const deadline = performance.now() + 1_000;
+  while (!condition() && performance.now() < deadline) await Bun.sleep(2);
+  expect(condition()).toBe(true);
+}
+
+describe("the lock probe's monitor against a server that stops answering", () => {
+  /** What a call rejected with, or "pending" when it did not end. */
+  function outcome(call: Promise<unknown>): Promise<string> {
+    return Promise.race([
+      call.then(() => "resolved", (error: Error) => error.message),
+      Bun.sleep(1_000).then(() => "pending"),
+    ]);
+  }
+
+  for (const stallsAt of ["startup", "query"] as const) {
+    // Catches: a connect or a snapshot with no deadline, which holds the gates' poll for ever
+    test(`ends a snapshot that stalls at the ${stallsAt} at the deadline`, async () => {
+      const server = await stalledServer(stallsAt);
+      const probe = scopedLockProbe({ socketPath: server.socketPath, user: "tear_admin", ioDeadlineMs: 100 });
+      try {
+        expect(await outcome(probe.snapshot())).toBe("scopedLockProbe: the monitor did not give a snapshot in 100 ms");
+        await until(() => server.ends() === 1);
+        // The next one asks a new monitor, and only one: the first was not retried.
+        expect(await outcome(probe.snapshot())).toContain("did not give a snapshot");
+        expect(server.connections()).toBe(2);
+      } finally {
+        probe.close();
+        server.close();
+      }
+    });
+
+    // Catches: close() that leaves a monitor open while it waits for the server
+    test(`close destroys a monitor that stalls at the ${stallsAt}`, async () => {
+      const server = await stalledServer(stallsAt);
+      const probe = scopedLockProbe({ socketPath: server.socketPath, user: "tear_admin", ioDeadlineMs: 60_000 });
+      try {
+        const snapshot = outcome(probe.snapshot());
+        await until(() => server.connections() === 1);
+        await Bun.sleep(20);
+        probe.close();
+        expect(await snapshot).toBe("scopedLockProbe: the probe is closed");
+        await until(() => server.ends() === 1);
+      } finally {
+        probe.close();
+        server.close();
+      }
+    });
+
+    // Catches: a snapshot queued before close() that opens a monitor after it
+    test(`opens no monitor after close for a queued snapshot, stalled at the ${stallsAt}`, async () => {
+      const server = await stalledServer(stallsAt);
+      const probe = scopedLockProbe({ socketPath: server.socketPath, user: "tear_admin", ioDeadlineMs: 60_000 });
+      try {
+        const first = outcome(probe.snapshot());
+        const queued = outcome(probe.snapshot());
+        await until(() => server.connections() === 1);
+        await Bun.sleep(20);
+        probe.close();
+        expect(await first).toBe("scopedLockProbe: the probe is closed");
+        expect(await queued).toBe("scopedLockProbe: the probe is closed");
+        expect(server.connections()).toBe(1);
+      } finally {
+        probe.close();
+        server.close();
+      }
+    });
+  }
+
+  // Catches: a cancel whose monitor connect has no deadline
+  test("ends the connect for a cancel at the deadline", async () => {
+    const server = await stalledServer("startup");
+    const probe = scopedLockProbe({ socketPath: server.socketPath, user: "tear_admin", ioDeadlineMs: 100 });
+    try {
+      await probe.track("123");
+      expect(await outcome(probe.interrupt("123"))).toBe("scopedLockProbe: the monitor did not connect in 100 ms");
+    } finally {
+      probe.close();
+      server.close();
+    }
+  });
 });

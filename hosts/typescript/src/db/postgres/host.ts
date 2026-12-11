@@ -132,13 +132,15 @@ export class PostgresHost {
     const gates = new DbGates({
       ...gatesOptions,
       quietWindowMs: gatesOptions.quietWindowMs ?? DEFAULT_QUIET_WINDOW_MS,
+      // The shared default is a wait for MySQL's victim weights. PostgreSQL has no such weights.
+      weightSettleMs: gatesOptions.weightSettleMs ?? 0,
       dialect: postgresDialect,
     });
     const deadlineMs = gatesOptions.ioDeadlineMs ?? defaultIoDeadlineMs(process.env);
     const probe = scopedLockProbe({
       socketPath: running.target.socketPath,
       user: running.target.user,
-      cancelDeadlineMs: deadlineMs,
+      ioDeadlineMs: deadlineMs,
       onOutcomeUnknown: (serverId) => running.gated.retire(serverId),
     });
     running.gated.beginTrial({ gates, probe });

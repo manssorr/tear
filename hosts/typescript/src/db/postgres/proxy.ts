@@ -14,6 +14,7 @@ import {
   buildNegotiateProtocolVersion,
   buildQuery,
   buildStartupMessage,
+  buildTerminate,
   readAuthentication,
   readBackendKeyData,
   readErrorResponse,
@@ -185,6 +186,11 @@ class RelayConnection {
   private startupDeadline: ReturnType<typeof raw.setTimeout> | undefined;
   /** The backend that the probe watches for this connection. */
   private tracked: string | undefined;
+  /** The client is gone, and the upstream stays until its backend exits. */
+  private left = false;
+  /** Ends the gates' wait for that exit. */
+  private exited: (() => void) | undefined;
+  private readonly gone: () => void;
 
   constructor(
     client: net.Socket,
@@ -193,7 +199,9 @@ class RelayConnection {
     syntheticPid: number,
     binding: PostgresProxyBinding,
     leaving: (untracked: Promise<void>) => void,
+    gone: () => void,
   ) {
+    this.gone = gone;
     this.client = client;
     this.binding = binding;
     this.leaving = leaving;
@@ -211,14 +219,19 @@ class RelayConnection {
       const phase = this.phase;
       if (phase.kind !== "relay" || phase.ready) this.upstream()?.resume();
     });
-    this.client.on("end", () => this.destroy());
-    this.client.on("error", () => this.destroy());
-    this.client.on("close", () => this.destroy());
+    this.client.on("end", () => this.leave());
+    this.client.on("error", () => this.leave());
+    this.client.on("close", () => this.leave());
   }
 
   destroy(): void {
     this.stopUpstream();
     this.client.destroy();
+  }
+
+  /** Whether nothing of the upstream is left. */
+  get closed(): boolean {
+    return this.phase.kind === "closed";
   }
 
   /** The real process id of this connection's backend, once the startup ended. */
@@ -249,6 +262,40 @@ class RelayConnection {
       this.tracked = undefined;
     }
     upstream?.destroy();
+    // This backend's locks are free, or soon will be. It need not have had a statement in flight.
+    if (phase.kind === "relay" && phase.gated !== undefined) this.binding.gates?.locksReleased();
+    this.exited?.();
+    this.gone();
+  }
+
+  /**
+   * The client ended its connection. The server does not stop a statement for that: it runs the
+   * sent unit to its end, and the backend holds its locks until it exits. A gated connection stays,
+   * so that the gates see both: first the unit in flight, then the exit as I/O they wait for.
+   */
+  private leave(): void {
+    const phase = this.phase;
+    if (phase.kind !== "relay" || phase.gated === undefined) {
+      this.destroy();
+      return;
+    }
+    if (this.left) return;
+    this.left = true;
+    this.queued.length = 0;
+    // Fails the units that the gates did not send.
+    phase.gated.close(new Error("tear: PostgreSQL connection closed"));
+    this.client.end(() => this.client.destroy());
+    phase.upstream.resume();
+    if (!phase.unit?.sent) this.terminate(phase);
+  }
+
+  /** Ends the backend, and holds each choice until it exited. */
+  private terminate(phase: RelayPhase): void {
+    const exit = new Promise<void>((resolve) => (this.exited = resolve));
+    void this.binding.gates?.track(phase.gated!.name + ": disconnect", exit);
+    // No end() here: Bun then closes the socket without a wait for the server. The backend closes it
+    // when it exits, and that is the only sign that its locks are free.
+    phase.upstream.write(buildTerminate());
   }
 
   /** Finish pending writes to the client, then close both halves of its socket. */
@@ -279,7 +326,7 @@ class RelayConnection {
       if (this.phase.kind === "closed") return;
       for (const span of this.frontend.push(chunk)) {
         this.onFrontendSpan(span);
-        if (this.client.writableEnded) return;
+        if (this.client.writableEnded || this.left) return;
       }
     } catch (error) {
       // A framer can accept later chunks after a ProtocolError. Never reuse it.
@@ -356,7 +403,7 @@ class RelayConnection {
     switch (span.type) {
       case "X":
         if (span.length !== 4) throw new ProtocolError("invalid Terminate length");
-        this.finish();
+        this.leave();
         break;
       case "Q": {
         const message = this.frontendMessage.push(span);
@@ -433,7 +480,7 @@ class RelayConnection {
         ...submission,
         send,
         fail: () => {
-          if (this.phase === phase) this.destroy();
+          if (this.phase === phase && !this.left) this.destroy();
         },
       });
     }
@@ -567,7 +614,7 @@ class RelayConnection {
 
   private deliver(writes: Buffer[], close: boolean): void {
     // Coalesce at most one read's spans, not a result. Forward large bodies in pieces.
-    if (writes.length > 0) {
+    if (writes.length > 0 && !this.left) {
       const bytes = writes.length === 1 ? writes[0] : Buffer.concat(writes);
       if (!this.client.write(bytes)) this.upstream()?.pause();
     }
@@ -609,6 +656,8 @@ class RelayConnection {
           const unit = phase.unit;
           if (unit?.sent) {
             phase.unit = undefined;
+            // Before `done`, so that the gates make no choice between the two.
+            if (this.left) this.terminate(phase);
             unit.handle?.done(unit.error);
           }
         } else {
@@ -657,12 +706,27 @@ export class PostgresProxyListener {
         socket.destroy();
         return;
       }
-      const relay = new RelayConnection(socket, options, passwordDigest, this.nextPid++, binding, (untracked) => {
-        this.leaving.add(untracked);
-        void untracked.finally(() => this.leaving.delete(untracked));
-      });
+      let socketClosed = false;
+      const relay: RelayConnection = new RelayConnection(
+        socket,
+        options,
+        passwordDigest,
+        this.nextPid++,
+        binding,
+        (untracked) => {
+          this.leaving.add(untracked);
+          void untracked.finally(() => this.leaving.delete(untracked));
+        },
+        () => {
+          if (socketClosed) this.connections.delete(relay);
+        },
+      );
       this.connections.add(relay);
-      socket.once("close", () => this.connections.delete(relay));
+      // It stays until both legs are gone, so that the end of the trial reaches either one.
+      socket.once("close", () => {
+        socketClosed = true;
+        if (relay.closed) this.connections.delete(relay);
+      });
     });
   }
 
