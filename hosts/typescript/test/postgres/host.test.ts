@@ -271,6 +271,153 @@ describePostgres("the life of a PostgreSQL host (requires TEAR_POSTGRES)", () =>
     await host.close();
   }, 30_000);
 
+  /** A host whose server the test can watch and pause: the socket directory is the run directory. */
+  async function watchedHost(options: Parameters<typeof postgresServer>[0] = {}) {
+    let socketDir = "";
+    const host = makeHost({
+      ...options,
+      setup: async (target) => {
+        socketDir = target.socketDir;
+      },
+    });
+    const trial = await host.trial();
+    const [line] = readFileSync(path.join(socketDir, "data", "postmaster.pid"), "utf8").split("\n");
+    return { host, trial, socketDir, pid: Number(line) };
+  }
+
+  /** The backends of the trial database, as the server counts them. */
+  async function trialSessions(socketDir: string): Promise<number> {
+    const client = new Client({ host: socketDir, port: 5432, user: "tear_admin", database: "postgres" });
+    await client.connect();
+    try {
+      const result = await client.query("SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = 'app'");
+      return result.rows[0].n;
+    } finally {
+      await client.end();
+    }
+  }
+
+  async function untilNoTrialSession(socketDir: string): Promise<void> {
+    const deadline = performance.now() + 5_000;
+    while ((await trialSessions(socketDir)) > 0) {
+      if (performance.now() > deadline) throw new Error("a backend of the trial database stayed");
+      await Bun.sleep(10);
+    }
+  }
+
+  /** The value of `work`, or "pending" when it takes longer than `ms`. */
+  function soon<T>(work: Promise<T>, ms = 2_000): Promise<T | "pending"> {
+    return Promise.race([work, Bun.sleep(ms).then(() => "pending" as const)]);
+  }
+
+  const ENDED = /^tear: this PostgreSQL trial was closed, aborted or replaced/;
+
+  // Catches: abort leaves the query connection open, or an ended trial opens one
+  test("closes the query connection at abort and close, and opens none after them", async () => {
+    const { host, trial: used, socketDir } = await watchedHost();
+    await used.query("SELECT 1");
+    expect(await trialSessions(socketDir)).toBe(1);
+    await used.abort();
+    await expect(used.query("SELECT pg_backend_pid()")).rejects.toThrow(ENDED);
+    await untilNoTrialSession(socketDir);
+
+    const unused = await host.trial();
+    await unused.abort();
+    await expect(unused.query("SELECT 42")).rejects.toThrow(ENDED);
+    expect(await trialSessions(socketDir)).toBe(0);
+
+    const closed = await host.trial();
+    await closed.query("SELECT 1");
+    await closed.close();
+    await expect(closed.query("SELECT 1")).rejects.toThrow(ENDED);
+    await untilNoTrialSession(socketDir);
+
+    const busy = await host.trial();
+    const running = busy.query("SELECT pg_sleep(3)").then(
+      () => "answered",
+      (error: Error) => error.message,
+    );
+    const deadline = performance.now() + 2_000;
+    while ((await trialSessions(socketDir)) === 0 && performance.now() < deadline) await Bun.sleep(10);
+    await busy.abort();
+    expect(await soon(running, 1_000)).toMatch(ENDED);
+    await host.close();
+  }, 30_000);
+
+  // Catches: two trial calls at once leave both handles live, so one can close the other's clients
+  test("opens one trial at a time, and the replaced handle cannot touch the current one", async () => {
+    const host = makeHost();
+    const [first, second] = await Promise.all([host.trial(), host.trial()]);
+    await expect(first.query("SELECT 1")).rejects.toThrow(ENDED);
+    await expect(first.gates.reached("after the next trial")).rejects.toThrow("torn down");
+    const client = await connect(second.url);
+    try {
+      await first.close();
+      await first.abort();
+      expect((await client.query("SELECT 1 AS a")).rows).toEqual([{ a: 1 }]);
+      expect((await second.query("SELECT 1 AS a")).rows).toEqual([["1"]]);
+    } finally {
+      await client.end().catch(() => {});
+      await host.close();
+    }
+  }, 30_000);
+
+  // Catches: a trial close or a host close waits for a query connection that is still opening
+  test("closes at once while the query connection is still opening", async () => {
+    const { host, trial, pid } = await watchedHost({ gates: { ioDeadlineMs: 60_000 } });
+    let hostClosed: Promise<void> | undefined;
+    // The paused postmaster takes the connection into its backlog and never answers the startup.
+    process.kill(pid, "SIGSTOP");
+    try {
+      const query = trial.query("SELECT 42").then(
+        () => "answered",
+        (error: Error) => error.message,
+      );
+      await Bun.sleep(50);
+      const closing = trial.close();
+      hostClosed = host.close();
+      expect(await soon(closing.then(() => "closed"))).toBe("closed");
+      expect(await soon(query, 100)).toMatch(ENDED);
+    } finally {
+      process.kill(pid, "SIGCONT");
+    }
+    await hostClosed;
+    expect(() => process.kill(pid, 0)).toThrow();
+  }, 30_000);
+
+  // Catches: a query waits for ever for a server that does not answer its startup
+  test("gives up on a query connection that does not open within the I/O deadline", async () => {
+    const { host, trial, pid } = await watchedHost({ gates: { ioDeadlineMs: 300 } });
+    process.kill(pid, "SIGSTOP");
+    try {
+      const query = trial.query("SELECT 42").then(
+        () => "answered",
+        (error: Error) => error.message,
+      );
+      expect(await soon(query)).toBe("tear: the trial's query connection did not open in 300 ms");
+    } finally {
+      process.kill(pid, "SIGCONT");
+    }
+    // A failed connection is not kept.
+    expect((await trial.query("SELECT 42")).rows).toEqual([["42"]]);
+    await host.close();
+  }, 30_000);
+
+  // Catches: a trial close that never ends keeps the server alive after the host closed
+  test("stops the server when a trial close does not end", async () => {
+    const { host, trial, socketDir, pid } = await watchedHost({ gates: { ioDeadlineMs: 200 } });
+    const close = trial.close.bind(trial);
+    trial.close = () => new Promise<void>(() => {});
+    try {
+      expect(await soon(host.close().then(() => "closed"), 8_000)).toBe("closed");
+      expect(() => process.kill(pid, 0)).toThrow();
+      expect(existsSync(socketDir)).toBe(false);
+    } finally {
+      trial.close = close;
+      await host.close();
+    }
+  }, 30_000);
+
   // Catches: a trial starts while setup still holds a connection to the template
   test("rejects the trial while a connection to the template is open", async () => {
     let leaked: Client | undefined;

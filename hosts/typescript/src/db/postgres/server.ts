@@ -156,7 +156,11 @@ export class PostgresServer {
     });
   }
 
-  /** Makes a trial database from the template, in call order. */
+  /**
+   * Makes a trial database from the template, in call order. The copy has the template's data and
+   * settings. It does not have the template's database `GRANT`s or its `CONNECTION LIMIT`: those
+   * start from the server's defaults.
+   */
   async resetDatabase(name: string, user: string): Promise<void> {
     if (name === POSTGRES_TEMPLATE_DATABASE) throw new Error("The template database cannot be reset.");
     const database = quoteIdentifier(name);
