@@ -3,7 +3,7 @@ import net from "node:net";
 import { raw } from "../../system/raw.ts";
 import type { DbGates } from "../gates.ts";
 import type { GatedConnection, StatementHandle, Submission } from "../types.ts";
-import { ExtendedBatches } from "./extended.ts";
+import { ExtendedBatches, type BatchChange, type ExtendedUnit } from "./extended.ts";
 import type { ScopedLockProbe } from "./probe.ts";
 import {
   MessageFramer,
@@ -114,14 +114,18 @@ export type PostgresProxyBinding =
   | { readonly gates: DbGates; readonly probe: ScopedLockProbe }
   | { readonly gates?: undefined; readonly probe?: Pick<ScopedLockProbe, "track" | "untrack"> };
 
-/** A unit that waits for its turn. It has no submission on an ungated listener. */
+/** A unit that waits for its turn: a batch with its steps, or a simple `Query`. */
 interface QueuedUnit {
   readonly message: Buffer;
-  readonly submission?: Pick<Submission, "sql" | "gated" | "canWaitOnLock">;
+  readonly steps?: ExtendedUnit["steps"];
+  /** What the gates get for a `Query`. Absent on an ungated listener. */
+  readonly query?: Pick<Submission, "sql" | "gated">;
 }
 
 interface QueryUnit {
   sent: boolean;
+  /** The changes of its batch that the server did not confirm yet, in message order. */
+  readonly changes: BatchChange[];
   handle?: StatementHandle;
   error?: string;
 }
@@ -343,12 +347,12 @@ class RelayConnection {
           this.fatal("0A000", "a simple Query inside an extended batch is not supported; send Sync first");
           break;
         }
-        let submission: QueuedUnit["submission"];
+        let query: QueuedUnit["query"];
         if (this.binding.gates !== undefined) {
           const sql = readQuery(message.subarray(5));
-          submission = { sql, gated: splitStatements(sql).length > 0 };
+          query = { sql, gated: splitStatements(sql).length > 0 };
         }
-        this.enqueue({ message, submission });
+        this.enqueue({ message, query });
         break;
       }
       case "P":
@@ -363,14 +367,7 @@ class RelayConnection {
       case "S": {
         const sync = this.frontendMessage.push(span);
         if (sync === undefined) break;
-        const { message, executes, sql } = this.batches.end(sync);
-        const submission = this.binding.gates === undefined ? undefined : {
-          sql,
-          gated: executes,
-          // With a portal that the proxy does not know, nothing rules a lock wait out.
-          canWaitOnLock: executes && sql === undefined ? true : undefined,
-        };
-        this.enqueue({ message, submission });
+        this.enqueue(this.batches.end(sync));
         break;
       }
       default:
@@ -400,14 +397,17 @@ class RelayConnection {
     if (phase.kind !== "relay" || !phase.ready || phase.unit !== undefined) return;
     const next = this.queued.shift();
     if (next === undefined) return;
-    const { message, submission } = next;
+    const { message, steps, query } = next;
 
-    const unit: QueryUnit = { sent: false };
+    const changes = steps?.filter((step): step is BatchChange => step.type !== "E") ?? [];
+    const unit: QueryUnit = { sent: false, changes };
     const send = () => {
       unit.sent = true;
       phase.upstream.write(message);
     };
     phase.unit = unit;
+    // No unit is in flight now, so the batch is read against what the server holds.
+    const submission = steps === undefined ? query : this.batches.submission(steps);
     if (phase.gated === undefined || submission === undefined) {
       send();
     } else {
@@ -451,6 +451,8 @@ class RelayConnection {
             if (span.header !== undefined) writes.push(span.header);
             if (span.body.length > 0) writes.push(span.body);
             partial = !span.end;
+            // ParseComplete, BindComplete and CloseComplete confirm the changes in order.
+            if (span.end && (span.type === "1" || span.type === "2" || span.type === "3")) this.confirmChange();
         }
         if (close) break;
       }
@@ -461,6 +463,11 @@ class RelayConnection {
     this.partialReply = partial;
     if (!close && starting && this.serverId !== undefined && this.binding.probe !== undefined) this.register(writes);
     else this.deliver(writes, close);
+  }
+
+  private confirmChange(): void {
+    const change = this.phase.kind === "relay" ? this.phase.unit?.changes.shift() : undefined;
+    if (change !== undefined) this.batches.commit(change);
   }
 
   /** Holds the first ReadyForQuery, and each queued unit, until the probe watches the backend. */
