@@ -72,6 +72,8 @@ export interface PostgresTrial {
 
 const DEFAULT_DATABASE = "app";
 const DEFAULT_USER = "app";
+/** `quietWindowMs` for a wire proxy: see the option in `DbGatesOptions`. */
+const DEFAULT_QUIET_WINDOW_MS = 50;
 
 interface Running {
   readonly server: PostgresServer;
@@ -127,7 +129,11 @@ export class PostgresHost {
     await running.template.endTrial();
 
     const gatesOptions = { ...this.options.gates, ...options.gates };
-    const gates = new DbGates({ ...gatesOptions, dialect: postgresDialect });
+    const gates = new DbGates({
+      ...gatesOptions,
+      quietWindowMs: gatesOptions.quietWindowMs ?? DEFAULT_QUIET_WINDOW_MS,
+      dialect: postgresDialect,
+    });
     const deadlineMs = gatesOptions.ioDeadlineMs ?? defaultIoDeadlineMs(process.env);
     const probe = scopedLockProbe({
       socketPath: running.target.socketPath,
