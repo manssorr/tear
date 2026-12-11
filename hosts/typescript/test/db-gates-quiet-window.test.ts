@@ -63,20 +63,21 @@ function trial(opts: DbGatesOptions) {
   const gates = new DbGatesCore({ pollMs: 1, ioDeadlineMs: 1_000, weightSettleMs: 0, ...opts }, clock.clock);
   gates.begin(undefined);
   let waiting: string[] = [];
+  let edges: Array<readonly [string, string]> = [];
   let polls = 0;
   const probe: LockProbe = {
     snapshot: async () => {
       polls++;
-      return { waiting: new Set(waiting), edges: [] };
+      return { waiting: new Set(waiting), edges };
     },
     interrupt: async () => {},
     close: () => {},
   };
   const open = (serverId: string): GatedConnection => gates.connection({ serverId: () => serverId, probe });
-  const submit = (conn: GatedConnection, gated = true): Sent => {
+  const submit = (conn: GatedConnection, gated = true, sql = "SELECT * FROM k FOR UPDATE"): Sent => {
     let at: number | undefined;
     const handle = conn.submit({
-      sql: "SELECT * FROM k FOR UPDATE",
+      sql,
       gated,
       send: () => void (at = clock.now()),
       fail: () => {},
@@ -88,8 +89,11 @@ function trial(opts: DbGatesOptions) {
     clock,
     submit,
     open,
-    /** Sets which connections the next snapshots report as waiting on a lock. */
-    report: (next: string[]) => void (waiting = next),
+    /** Sets which connections the next snapshots report as waiting on a lock, and for whom. */
+    report: (next: string[], nextEdges: Array<readonly [string, string]> = []) => {
+      waiting = next;
+      edges = nextEdges;
+    },
     polls: () => polls,
     a: open("a"),
     b: open("b"),
@@ -132,7 +136,135 @@ async function lateSecondActor(t: Trial) {
   return { next, late, replied };
 }
 
+const GRACE = 30;
+/** When the never-quiet bound ends a wait that began at 0. */
+const CAP = BUDGET + WINDOW;
+
+/** `a` and `b` wait on each other, as the server shows it before it breaks the deadlock. */
+function deadlock(t: Trial) {
+  const first = t.submit(t.a, false);
+  const second = t.submit(t.b, false);
+  t.report(["a", "b"], [["a", "b"], ["b", "a"]]);
+  return { first, second };
+}
+
+/** One short ungated unit after another on `conn`, up to `end`, so that no window is ever free. */
+async function stream(t: Trial, conn: GatedConnection, start: number, end: number): Promise<void> {
+  let unit = t.submit(conn, false);
+  for (let time = start + 10; time < end; time += 10) {
+    await t.clock.to(time);
+    unit.handle.done();
+    unit = t.submit(conn, false);
+  }
+  await t.clock.to(end);
+}
+
+/** A clock that counts how often the gates read it. */
+function countingClock() {
+  let reads = 0;
+  const clock: GatesClock = {
+    now: () => {
+      reads++;
+      return 1_000;
+    },
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+  };
+  return { clock, reads: () => reads };
+}
+
 describe("DbGates quietWindowMs", () => {
+  test(
+    "at 0 the gates read the clock as often as without a window",
+    async () => {
+      // Catches: a window path reads the clock at 0, which changes what MySQL runs
+      for (let round = 0; round < ROUNDS; round++) {
+        for (const options of [{}, { quietWindowMs: 0 }]) {
+          const paused = countingClock();
+          const held = new DbGatesCore(options, paused.clock);
+          held.pause();
+          const conn = held.connection({
+            serverId: () => "a",
+            probe: { snapshot: async () => ({ waiting: new Set(), edges: [] }), interrupt: async () => {}, close: () => {} },
+          });
+          conn.submit({ sql: "SELECT 1", gated: true, send: () => {}, fail: () => {} });
+          expect(paused.reads()).toBe(0);
+          held.teardown();
+
+          const idle = countingClock();
+          const gates = new DbGatesCore(options, idle.clock);
+          expect(await gates.settle()).toMatchObject({ settled: true });
+          expect(idle.reads()).toBe(2);
+          gates.teardown();
+        }
+      }
+    },
+    TIMEOUT,
+  );
+
+  test("refuses a window that is not a finite number of 0 or more", () => {
+    // Catches: a negative or non-finite window is accepted and picks the monotonic clock
+    for (const quietWindowMs of [-1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() => new DbGatesCore({ quietWindowMs })).toThrow(/^tear: quietWindowMs/);
+    }
+    for (const quietWindowMs of [0, 0.5, 50]) new DbGatesCore({ quietWindowMs }).teardown();
+  });
+
+  test(
+    "a deadlock that the server breaks after the never-quiet bound is no stall",
+    () =>
+      // Catches: the never-quiet bound cuts the deadlock grace short
+      inRounds({ quietWindowMs: WINDOW, ioDeadlineMs: 40, deadlockGraceMs: 250 }, async (t) => {
+        const start = t.clock.now();
+        const { first, second } = deadlock(t);
+        const settle = settling(t);
+        await t.clock.to(start + 80);
+        expect(settle.outcome).toBeUndefined();
+        t.report([]);
+        first.handle.done("40P01");
+        second.handle.done();
+        await t.clock.to(start + 80 + WINDOW);
+        expect(settle.outcome).toMatchObject({ settled: true, reason: "idle" });
+      }),
+    TIMEOUT,
+  );
+
+  test(
+    "a cycle at the never-quiet bound moves it by deadlockGraceMs one time",
+    () =>
+      // Catches: a cycle that stays moves the bound again and again
+      inRounds({ quietWindowMs: WINDOW, ioDeadlineMs: BUDGET, deadlockGraceMs: GRACE }, async (t) => {
+        const start = t.clock.now();
+        const parked = t.submit(t.open("p"));
+        deadlock(t);
+        const settle = settling(t);
+        await stream(t, t.open("c"), start, start + CAP + GRACE - 1);
+        expect(settle.outcome).toBeUndefined();
+        await t.clock.to(start + CAP + GRACE);
+        expect(settle.outcome).toMatchObject({ settled: false, reason: "io" });
+        expect(settle.outcome!.pendingIo[0]).toMatch(/did not become quiet/);
+        expect(parked.at()).toBeUndefined();
+      }),
+    TIMEOUT,
+  );
+
+  test(
+    "an unrelated COMMIT just before the never-quiet bound does not hide the cycle",
+    () =>
+      // Catches: the bound reads the cycle that a COMMIT cleared, before the next probe
+      inRounds({ quietWindowMs: WINDOW, ioDeadlineMs: BUDGET, deadlockGraceMs: GRACE, pollMs: 5 }, async (t) => {
+        const start = t.clock.now();
+        const unrelated = t.open("e");
+        deadlock(t);
+        const settle = settling(t);
+        await stream(t, t.open("c"), start, start + CAP - 1);
+        t.submit(unrelated, false, "COMMIT").handle.done();
+        await t.clock.to(start + CAP + 5);
+        expect(settle.outcome).toBeUndefined();
+      }),
+    TIMEOUT,
+  );
+
   test(
     "a unit that arrives inside the window is a candidate of the next choice",
     () =>

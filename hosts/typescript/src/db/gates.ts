@@ -80,7 +80,9 @@ export interface DbGatesOptions extends StepSchedulerOptions {
    * Cost at 50 ms, measured with Prisma and a PostgreSQL relay: 51 to 54 ms median from reply to
    * choice, about 0.52 s for 10 choices. A statement that arrives later than the window still misses
    * its choice. When activity never leaves a window free, settle reports no-quiet after
-   * `ioDeadlineMs` plus one window.
+   * `ioDeadlineMs` plus one window. With a wait-for cycle at that point, the bound moves one time,
+   * `deadlockGraceMs` later. It must be a finite number of 0 or more. At 0 the gates neither read
+   * the clock nor start a timer for it.
    */
   readonly quietWindowMs?: number;
 }
@@ -231,7 +233,7 @@ export class DbGatesCore implements HostScheduler {
   private stalled = false;
   private readonly abortListeners = new Set<() => void>();
 
-  constructor(opts: DbGatesOptions = {}, clock: GatesClock = opts.quietWindowMs ? monotonicClock : rawClock) {
+  constructor(opts: DbGatesOptions = {}, clock: GatesClock = (opts.quietWindowMs ?? 0) > 0 ? monotonicClock : rawClock) {
     this.steps = new StepScheduler(opts);
     this.dialect = opts.dialect ?? mysqlDialect;
     this.ioDeadlineMs = opts.ioDeadlineMs ?? defaultIoDeadlineMs(process.env);
@@ -241,6 +243,9 @@ export class DbGatesCore implements HostScheduler {
     this.deadlockGraceMs = opts.deadlockGraceMs ?? 250;
     this.lockSettleMs = opts.lockSettleMs ?? 0;
     this.quietWindowMs = opts.quietWindowMs ?? 0;
+    if (!Number.isFinite(this.quietWindowMs) || this.quietWindowMs < 0) {
+      throw new Error(`tear: quietWindowMs must be a finite number of 0 or more, not ${this.quietWindowMs}`);
+    }
     this.clock = clock;
   }
 
@@ -798,7 +803,8 @@ export class DbGatesCore implements HostScheduler {
     let seen = this.activity;
     let quiet = 0;
     let nextPoll = 0;
-    const began = this.clock.now();
+    // Only a window can keep this wait from its end, so at 0 the clock is not read for it.
+    const bound = this.quietWindowMs > 0 ? { began: this.clock.now(), extended: false } : null;
     for (;;) {
       if (this.generation !== gen) return { kind: "teardown" };
       if (!this.driving && !this.observing) return { kind: "paused" };
@@ -808,7 +814,7 @@ export class DbGatesCore implements HostScheduler {
       const overdue = units.filter((unit) => !unit.waiting && now - unit.since >= this.ioDeadlineMs);
       if (overdue.length > 0) return { kind: "io", pendingIo: overdue.map((unit) => unit.label) };
       // Before the probes: a stream of completions can make each probe stale and probe again.
-      const restless = this.neverQuiet(began);
+      const restless = bound === null ? null : this.neverQuiet(bound, statements > 0 && now >= nextPoll);
       if (restless !== null) return { kind: "io", pendingIo: restless };
       // A completion since the last probe may have released a lock a statement is still marked
       // waiting on: an autocommit or multi-statement COMMIT, a DDL, `SET autocommit = 1`, a
@@ -986,16 +992,26 @@ export class DbGatesCore implements HostScheduler {
   }
 
   /**
-   * The no-quiet report for a wait for quiet that began at `began` and did not end, or null: short
-   * statements that each meet their I/O deadline can restart the window for ever. The extra window
-   * is for a statement that answers just inside its deadline.
+   * The no-quiet report for a wait for quiet that did not end, or null: short statements that each
+   * meet their I/O deadline can restart the window for ever. The extra window is for a statement
+   * that answers just inside its deadline. As for the `lockSettleMs` hold, a cycle at the bound
+   * moves it one time by `deadlockGraceMs`, because the server may be breaking a deadlock.
    */
-  private neverQuiet(began: number): string[] | null {
-    if (this.quietWindowMs <= 0 || this.observing) return null;
+  private neverQuiet(wait: { readonly began: number; extended: boolean }, pollDue: boolean): string[] | null {
+    if (this.observing) return null;
     const budget = this.ioDeadlineMs + this.quietWindowMs;
-    if (this.clock.now() - began < budget) return null;
+    const late = this.clock.now() - wait.began - budget;
+    if (late < 0) return null;
+    if (this.cycle) wait.extended = true;
+    if (late < this.deadlockGraceMs) {
+      if (wait.extended) return null;
+      // A transaction end clears the cycle until the next snapshot: read that one first. Past the
+      // grace this no longer delays the report, so completions that outrun the probes cannot.
+      if (pollDue || this.completionGen !== this.polledCompletionGen) return null;
+    }
     const pending = [...this.parkedItems(), ...this.units()].map((item) => item.label);
-    return [`the database gates did not become quiet in ${budget} ms: ${pending.join(", ") || "activity does not stop"}`];
+    const waited = Math.round(this.clock.now() - wait.began);
+    return [`the database gates did not become quiet in ${waited} ms: ${pending.join(", ") || "activity does not stop"}`];
   }
 
   /** Step 3: every sent statement waits on a lock and nothing is runnable. */
@@ -1073,7 +1089,7 @@ export class DbGatesCore implements HostScheduler {
 
   private bump(): void {
     this.activity++;
-    this.activityAt = this.clock.now();
+    if (this.quietWindowMs > 0) this.activityAt = this.clock.now();
     const waiters = this.activityWaiters;
     this.activityWaiters = [];
     for (const wake of waiters) wake();
