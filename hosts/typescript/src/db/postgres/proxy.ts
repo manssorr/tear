@@ -1,6 +1,8 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import net from "node:net";
 import { raw } from "../../system/raw.ts";
+import type { DbGates } from "../gates.ts";
+import type { GatedConnection, StatementHandle } from "../types.ts";
 import type { ScopedLockProbe } from "./probe.ts";
 import {
   MessageFramer,
@@ -14,6 +16,7 @@ import {
   readBackendKeyData,
   readErrorResponse,
   readPasswordMessage,
+  readQuery,
   readReadyForQuery,
   readStartupPacket,
   type BackendKey,
@@ -21,6 +24,7 @@ import {
   type StartupParameter,
   type TransactionStatus,
 } from "./protocol.ts";
+import { splitStatements } from "./sql.ts";
 
 const SYNTHETIC_PID_BASE = 2 ** 30;
 const REFUSE_ENCRYPTION = Buffer.from("N");
@@ -105,16 +109,36 @@ export interface PostgresProxyOptions {
 }
 
 /** What the connections of one trial are registered with. */
-export interface PostgresProxyBinding {
-  /** Watches each upstream backend of the trial for lock waits. */
-  readonly probe?: Pick<ScopedLockProbe, "track" | "untrack">;
+export type PostgresProxyBinding =
+  | { readonly gates: DbGates; readonly probe: ScopedLockProbe }
+  | { readonly gates?: undefined; readonly probe?: Pick<ScopedLockProbe, "track" | "untrack"> };
+
+interface QueuedQuery {
+  readonly message: Buffer;
+  readonly sql?: string;
+}
+
+interface QueryUnit {
+  sent: boolean;
+  handle?: StatementHandle;
+  error?: string;
+}
+
+interface RelayPhase {
+  readonly kind: "relay";
+  readonly upstream: net.Socket;
+  readonly realKey: BackendKey;
+  status: TransactionStatus;
+  ready: boolean;
+  unit?: QueryUnit;
+  gated?: GatedConnection;
 }
 
 type Phase =
   | { kind: "startup"; bytes: Buffer }
   | { kind: "password"; packet: Buffer }
   | { kind: "upstream-startup"; upstream: net.Socket; realKey?: BackendKey }
-  | { kind: "relay"; upstream: net.Socket; realKey: BackendKey; status: TransactionStatus; inFlight: boolean }
+  | RelayPhase
   | { kind: "closed" };
 
 class RelayConnection {
@@ -123,12 +147,12 @@ class RelayConnection {
   private readonly backend = new MessageFramer();
   private readonly frontendMessage = new WholeMessage();
   private readonly backendMessage = new WholeMessage();
-  private readonly queued: Buffer[] = [];
+  private readonly queued: QueuedQuery[] = [];
   private readonly client: net.Socket;
   private readonly options: PostgresProxyOptions;
   private readonly passwordDigest: Buffer;
   private readonly syntheticPid: number;
-  private readonly probe: PostgresProxyBinding["probe"];
+  private readonly binding: PostgresProxyBinding;
   /** Keeps an untrack that has not returned, so that the listener can wait for it. */
   private readonly leaving: (untracked: Promise<void>) => void;
   private startupDeadline: ReturnType<typeof raw.setTimeout> | undefined;
@@ -144,7 +168,7 @@ class RelayConnection {
     leaving: (untracked: Promise<void>) => void,
   ) {
     this.client = client;
-    this.probe = binding.probe;
+    this.binding = binding;
     this.leaving = leaving;
     const startupMs = options.startupDeadlineMs ?? STARTUP_DEADLINE_MS;
     this.startupDeadline = raw.setTimeout(
@@ -156,7 +180,10 @@ class RelayConnection {
     this.syntheticPid = syntheticPid;
     this.client.setNoDelay(true);
     this.client.on("data", (chunk: Buffer) => this.onClientData(chunk));
-    this.client.on("drain", () => this.upstream()?.resume());
+    this.client.on("drain", () => {
+      const phase = this.phase;
+      if (phase.kind !== "relay" || phase.ready) this.upstream()?.resume();
+    });
     this.client.on("end", () => this.destroy());
     this.client.on("error", () => this.destroy());
     this.client.on("close", () => this.destroy());
@@ -179,12 +206,18 @@ class RelayConnection {
   }
 
   private stopUpstream(): void {
+    const phase = this.phase;
     const upstream = this.upstream();
     this.phase = { kind: "closed" };
+    if (phase.kind === "relay") {
+      phase.gated?.close(new Error("tear: PostgreSQL connection closed"));
+      // A sent unit may never get a ReadyForQuery. Release it after closing the gates connection.
+      phase.unit?.handle?.done(phase.unit.error ?? "08006");
+    }
     this.queued.length = 0;
     raw.clearTimeout(this.startupDeadline);
     if (this.tracked !== undefined) {
-      this.leaving(this.probe!.untrack(this.tracked));
+      this.leaving(this.binding.probe!.untrack(this.tracked));
       this.tracked = undefined;
     }
     upstream?.destroy();
@@ -295,7 +328,8 @@ class RelayConnection {
       case "Q": {
         const message = this.frontendMessage.push(span);
         if (message === undefined) break;
-        this.queued.push(message);
+        const sql = this.binding.gates === undefined ? undefined : readQuery(message.subarray(5));
+        this.queued.push({ message, sql });
         this.sendNext();
         break;
       }
@@ -318,11 +352,29 @@ class RelayConnection {
 
   private sendNext(): void {
     const phase = this.phase;
-    if (phase.kind !== "relay" || phase.inFlight) return;
+    if (phase.kind !== "relay" || !phase.ready || phase.unit !== undefined) return;
     const query = this.queued.shift();
     if (query === undefined) return;
-    phase.inFlight = true;
-    phase.upstream.write(query);
+    const { message, sql } = query;
+
+    const unit: QueryUnit = { sent: false };
+    const send = () => {
+      unit.sent = true;
+      phase.upstream.write(message);
+    };
+    phase.unit = unit;
+    if (phase.gated === undefined || sql === undefined) {
+      send();
+    } else {
+      unit.handle = phase.gated.submit({
+        sql,
+        gated: splitStatements(sql).length > 0,
+        send,
+        fail: () => {
+          if (this.phase === phase) this.destroy();
+        },
+      });
+    }
   }
 
   private onUpstreamData(chunk: Buffer): void {
@@ -360,26 +412,27 @@ class RelayConnection {
       // The upstream stream might already end in a partial frame. Close without injecting bytes.
       close = true;
     }
-    if (!close && starting && this.serverId !== undefined && this.probe !== undefined) this.register(writes);
+    if (!close && starting && this.serverId !== undefined && this.binding.probe !== undefined) this.register(writes);
     else this.deliver(writes, close);
   }
 
   /** Holds the first ReadyForQuery, and each queued unit, until the probe watches the backend. */
   private register(writes: Buffer[]): void {
     const phase = this.phase;
-    if (phase.kind !== "relay") return;
-    phase.inFlight = true;
+    const { binding } = this;
+    if (phase.kind !== "relay" || binding.probe === undefined) return;
     phase.upstream.pause();
-    this.tracked = this.serverId!;
-    this.probe!.track(this.tracked).then(
-      () => {
-        if (this.phase !== phase) return;
-        phase.inFlight = false;
-        phase.upstream.resume();
-        this.deliver(writes, false);
-      },
-      () => this.fatal("08006", "could not watch the backend for lock waits"),
-    );
+    const serverId = String(phase.realKey.processId);
+    this.tracked = serverId;
+    void binding.probe.track(serverId).then(() => {
+      if (this.phase !== phase) return;
+      if (binding.gates !== undefined) {
+        phase.gated = binding.gates.connection({ serverId: () => serverId, probe: binding.probe });
+      }
+      phase.ready = true;
+      phase.upstream.resume();
+      this.deliver(writes, false);
+    }).catch(() => this.fatal("08006", "could not register the backend for lock waits"));
   }
 
   private deliver(writes: Buffer[], close: boolean): void {
@@ -413,10 +466,17 @@ class RelayConnection {
         const status = readReadyForQuery(body);
         if (phase.kind === "upstream-startup" && phase.realKey !== undefined) {
           raw.clearTimeout(this.startupDeadline);
-          this.phase = { kind: "relay", upstream: phase.upstream, realKey: phase.realKey, status, inFlight: false };
+          this.phase = {
+            kind: "relay", upstream: phase.upstream, realKey: phase.realKey, status,
+            ready: this.binding.probe === undefined,
+          };
         } else if (phase.kind === "relay") {
           phase.status = status;
-          phase.inFlight = false;
+          const unit = phase.unit;
+          if (unit?.sent) {
+            phase.unit = undefined;
+            unit.handle?.done(unit.error);
+          }
         } else {
           throw new ProtocolError("ReadyForQuery without BackendKeyData");
         }
@@ -424,6 +484,9 @@ class RelayConnection {
       }
       case "E": {
         const fields = readErrorResponse(body);
+        if (phase.kind === "relay" && phase.unit?.sent) {
+          phase.unit.error ??= fields.find(({ type }) => type === "C")?.value;
+        }
         const severity = fields.find(({ type }) => type === "V") ?? fields.find(({ type }) => type === "S");
         if (phase.kind === "upstream-startup" && fields.some(({ type, value }) => type === "C" && value === "53300")) {
           const reason = fields.find(({ type }) => type === "M")?.value;
