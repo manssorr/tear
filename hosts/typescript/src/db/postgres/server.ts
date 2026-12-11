@@ -16,13 +16,22 @@ import {
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { connectPostgres, PostgresServerError, quoteIdentifier, quoteLiteral, type PostgresClient } from "./client.ts";
+import {
+  connectPostgres,
+  PostgresServerError,
+  quoteIdentifier,
+  quoteLiteral,
+  type PostgresClient,
+  type PostgresResult,
+} from "./client.ts";
 
 export interface PostgresServerOptions {
   /** Path to postgres. Defaults to TEAR_POSTGRES. */
   readonly binary?: string;
   /** Parent of the per-user private root. Defaults to tmpfs when present. */
   readonly root?: string;
+  /** How long reset waits for template sessions to exit. Defaults to 5,000 ms. */
+  readonly templateWaitMs?: number;
 }
 
 export interface PostgresServerTarget {
@@ -44,6 +53,8 @@ const SOCKET_PATH_LIMIT = 100;
 const START_TIMEOUT_MS = 30_000;
 const SETUP_STOP_GRACE_MS = 2_000;
 const STOP_TIMEOUT_MS = 5_000;
+const TEMPLATE_WAIT_MS = 5_000;
+const TEMPLATE_POLL_MS = 20;
 
 type Child = Bun.Subprocess<"ignore", number, number>;
 
@@ -127,22 +138,28 @@ export class PostgresServer {
     const owner = quoteIdentifier(user);
 
     const reset = this.lastReset.then(() => this.withAdmin(async (admin) => {
-      const [sessions] = await admin.query(
-        `SELECT 1 FROM pg_catalog.pg_stat_activity WHERE datname = ${quoteLiteral(POSTGRES_TEMPLATE_DATABASE)} LIMIT 1`,
-      );
-      if (sessions!.rows.length > 0) throw new Error(TEMPLATE_BUSY);
+      const deadline = performance.now() + (this.options.templateWaitMs ?? TEMPLATE_WAIT_MS);
+      const sessions = await waitForTemplateSessions(admin, deadline);
+      if (sessions.length > 0) throw new Error(TEMPLATE_BUSY + describeTemplateSessions(sessions));
 
       await admin.query(`DROP DATABASE IF EXISTS ${database} WITH (FORCE)`);
-      try {
-        await admin.query(
-          `CREATE DATABASE ${database} TEMPLATE ${quoteIdentifier(POSTGRES_TEMPLATE_DATABASE)} OWNER ${owner}`,
-        );
-      } catch (error) {
-        // A connection can reach the template after the first check and before CREATE locks it.
-        if (error instanceof PostgresServerError && error.code === "55006") {
-          throw new Error(TEMPLATE_BUSY, { cause: error });
+      const create = `CREATE DATABASE ${database} TEMPLATE ${quoteIdentifier(POSTGRES_TEMPLATE_DATABASE)} OWNER ${owner}`;
+      for (;;) {
+        try {
+          await admin.query(create);
+          return;
+        } catch (error) {
+          // A connection can reach the template after the first check and before CREATE locks it.
+          if (!(error instanceof PostgresServerError) || error.code !== "55006") throw error;
+          const remaining = await waitForTemplateSessions(admin, deadline);
+          if (performance.now() >= deadline) {
+            throw new Error(
+              `The trial database ${database} is gone. The next reset will rebuild it. ` +
+                TEMPLATE_BUSY + describeTemplateSessions(remaining),
+              { cause: error },
+            );
+          }
         }
-        throw error;
       }
     }));
     this.lastReset = reset.catch(() => {});
@@ -302,6 +319,25 @@ deadlock_timeout = '20ms'
       throw error;
     }
   }
+}
+
+async function waitForTemplateSessions(admin: PostgresClient, deadline: number): Promise<PostgresResult["rows"]> {
+  // A client can disconnect before its backend finishes dropping temporary tables.
+  for (;;) {
+    const [sessions] = await admin.query(
+      `SELECT pid, application_name FROM pg_catalog.pg_stat_activity
+       WHERE datname = ${quoteLiteral(POSTGRES_TEMPLATE_DATABASE)} ORDER BY pid`,
+    );
+    const remaining = deadline - performance.now();
+    if (sessions!.rows.length === 0 || remaining <= 0) return sessions!.rows;
+    await Bun.sleep(Math.min(TEMPLATE_POLL_MS, remaining));
+  }
+}
+
+function describeTemplateSessions(sessions: PostgresResult["rows"]): string {
+  if (sessions.length === 0) return "";
+  const details = sessions.map(([pid, application]) => `PID ${pid} (application_name=${JSON.stringify(application)})`);
+  return ` Remaining sessions: ${details.join(", ")}.`;
 }
 
 async function runCommand(

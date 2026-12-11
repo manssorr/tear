@@ -8,6 +8,7 @@ const describePostgres = POSTGRES ? describe : describe.skip;
 const APP = "tear_app";
 const TEMPLATE = "tear_template";
 const TRIAL = "tear_trial";
+const TEMPLATE_WAIT_MS = 200;
 
 describePostgres("PostgreSQL trial reset (requires TEAR_POSTGRES)", () => {
   let root: string | undefined;
@@ -29,7 +30,7 @@ describePostgres("PostgreSQL trial reset (requires TEAR_POSTGRES)", () => {
 
   beforeAll(async () => {
     root = mkdtempSync("/tmp/tear-pg16-");
-    server = new PostgresServer({ root });
+    server = new PostgresServer({ root, templateWaitMs: TEMPLATE_WAIT_MS });
     target = await server.start();
     console.info(`Owned PostgreSQL PID ${target.pid}, directory ${target.directory}`);
     await server.createAppRole(APP);
@@ -99,19 +100,72 @@ describePostgres("PostgreSQL trial reset (requires TEAR_POSTGRES)", () => {
     });
   }, 15_000);
 
-  // Catches: a leaked setup session gets a generic error and destroys the current trial
+  // Catches: reset refuses while a disconnected setup backend removes its temporary tables
+  test("resets after setup closes a session with 300 temporary tables", async () => {
+    const ddl = Array.from({ length: 300 }, (_, i) => `CREATE TEMP TABLE setup_${i} (id integer)`).join(";\n");
+    for (let attempt = 0; attempt < 10; attempt++) {
+      await withClient(TEMPLATE, (template) => template.query(ddl));
+      await server.resetDatabase(TRIAL, APP);
+      await withClient(TRIAL, async (client) => {
+        const [items] = await client.query("SELECT id FROM items");
+        expect(items?.rows).toEqual([["7"]]);
+      });
+    }
+  }, 30_000);
+
+  // Catches: reset refuses too soon, omits the leaked session, or destroys the current trial
   test("asks setup to close its template connections and lets the caller retry", async () => {
     await server.resetDatabase(TRIAL, APP);
     await withClient(TRIAL, async (trial) => {
       await withClient(TEMPLATE, async (template) => {
+        const [, backend] = await template.query("SET application_name = 'ticket 16 setup'; SELECT pg_backend_pid()");
+        const pid = backend!.rows[0]![0];
+        const start = performance.now();
         await expect(server.resetDatabase(TRIAL, APP)).rejects.toThrow(
-          "Close all connections to tear_template in setup() before you reset the trial database.",
+          `Close all connections to tear_template in setup() before you reset the trial database. Remaining sessions: PID ${pid} (application_name="ticket 16 setup").`,
         );
+        expect(performance.now() - start).toBeGreaterThanOrEqual(TEMPLATE_WAIT_MS);
         expect((await template.query("SELECT 1"))[0]?.rows).toEqual([["1"]]);
         await trial.query("INSERT INTO items VALUES (42)");
       });
       await server.resetDatabase(TRIAL, APP);
     });
+    await withClient(TRIAL, async (client) => {
+      const [items] = await client.query("SELECT id FROM items");
+      expect(items?.rows).toEqual([["7"]]);
+    });
+  }, 15_000);
+
+  // Catches: a template session that arrives during reset gets no rebuild instructions
+  test("reports that the next reset will rebuild a trial dropped before the template became busy", async () => {
+    await server.resetDatabase(TRIAL, APP);
+    await withClient("postgres", async (lock) => {
+      // A SHARE lock lets the session check read pg_database but makes DROP wait.
+      await lock.query("BEGIN; LOCK TABLE pg_catalog.pg_database IN SHARE MODE");
+      const reset = server.resetDatabase(TRIAL, APP);
+      void reset.catch(() => {});
+      try {
+        const deadline = performance.now() + 2_000;
+        for (;;) {
+          const [blocked] = await lock.query(`
+            SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_locks
+              WHERE relation = 'pg_catalog.pg_database'::regclass AND mode = 'RowExclusiveLock' AND NOT granted)
+          `);
+          if (blocked!.rows[0]![0] === "t") break;
+          if (performance.now() >= deadline) throw new Error("Reset did not reach DROP DATABASE.");
+          await Bun.sleep(10);
+        }
+        await withClient(TEMPLATE, async () => {
+          await lock.query("COMMIT");
+          await expect(reset).rejects.toThrow('The trial database "tear_trial" is gone. The next reset will rebuild it.');
+          await expect(withClient(TRIAL, async () => {})).rejects.toMatchObject({ code: "3D000" });
+        });
+      } finally {
+        await lock.query("ROLLBACK");
+        await reset.catch(() => {});
+      }
+    }, target.user);
+    await server.resetDatabase(TRIAL, APP);
     await withClient(TRIAL, async (client) => {
       const [items] = await client.query("SELECT id FROM items");
       expect(items?.rows).toEqual([["7"]]);
