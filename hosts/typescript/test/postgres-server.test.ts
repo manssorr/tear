@@ -124,7 +124,7 @@ describePostgres("owned PostgreSQL server (requires TEAR_POSTGRES)", () => {
     const args = JSON.stringify({ root, binary: options.binary ?? POSTGRES });
     const host = Bun.spawn({
       cmd: [process.execPath, "-e", [
-        "import { renameSync, writeFileSync } from 'node:fs';",
+        "import { existsSync, renameSync, writeFileSync } from 'node:fs';",
         "import { PostgresServer } from " + JSON.stringify(new URL("../src/db/postgres/server.ts", import.meta.url).href) + ";",
         options.beforeStart ?? "",
         "const server = new PostgresServer(" + args + ");",
@@ -180,6 +180,100 @@ describePostgres("owned PostgreSQL server (requires TEAR_POSTGRES)", () => {
       expect(alive(target.pid)).toBe(false);
       expect(existsSync(target.directory)).toBe(false);
     });
+  }, 15_000);
+
+  function sharedMemoryCount(): number {
+    const snapshot = Bun.spawnSync(["ipcs", "-m"]);
+    if (snapshot.exitCode !== 0) throw new Error("ipcs failed: " + snapshot.stderr.toString());
+    return snapshot.stdout.toString().split("\n").filter((line) => /^\s*(?:m\s+\d+|0x[\da-f]+\s+\d+)\s/i.test(line)).length;
+  }
+
+  function signalFixtureGroup(pgid: number, signal: NodeJS.Signals): void {
+    try {
+      process.kill(-pgid, signal);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+    }
+  }
+
+  function fixtureGroupIsAlive(pgid: number): boolean {
+    const ps = Bun.spawnSync(["ps", "-axo", "pgid=,stat="]);
+    if (ps.exitCode !== 0) throw new Error("ps failed: " + ps.stderr.toString());
+    return ps.stdout.toString().trim().split("\n").some((line) => {
+      const [group, status] = line.trim().split(/\s+/);
+      return Number(group) === pgid && !status?.startsWith("Z");
+    });
+  }
+
+  // Catches: host exit removes files from under real initdb and leaves its setup group running
+  test.each(["process.exit", "host SIGINT listener"])("interrupts real initdb when the host exits via %s", async (exitMode) => {
+    const marker = path.join(root, "real-initdb");
+    const initdb = path.join(path.dirname(POSTGRES!), "initdb");
+    const log = path.join(root, "initdb.log");
+    const binary = fakeBinary("postgres", "exec " + shellArg(POSTGRES!) + ' "$@"');
+    fakeBinary("initdb", [
+      'printf "%s\n%s\n" "$$" "$2" > ' + shellArg(marker + ".tmp"),
+      "/bin/mv " + shellArg(marker + ".tmp") + " " + shellArg(marker),
+      "exec " + shellArg(initdb) + ' "$@" > ' + shellArg(log) + " 2>&1",
+    ].join("\n"));
+    const baseline = sharedMemoryCount();
+    const trigger = path.join(root, "exit-now");
+    const signalSent = path.join(root, "setup-sigint");
+    const beforeStart = [
+      "const sendSignal = process.kill.bind(process);",
+      "process.kill = (pid, signal) => {",
+      "  const sent = sendSignal(pid, signal);",
+      "  if (pid < 0 && signal === 'SIGINT') writeFileSync(" + JSON.stringify(signalSent) + ", String(pid));",
+      "  return sent;",
+      "};",
+      exitMode === "process.exit"
+        ? "setInterval(() => { if (existsSync(" + JSON.stringify(trigger) + ")) process.exit(0); }, 10);"
+        : "process.on('SIGINT', () => process.exit(0));",
+    ].join("\n");
+    let setupGroup: number | undefined;
+    let directory: string | undefined;
+    try {
+      await withHost("", async (host) => {
+        await waitUntil(() => existsSync(marker), "Fixture initdb did not start");
+        const [pid, data] = readFileSync(marker, "utf8").trimEnd().split("\n");
+        const initPid = Number(pid);
+        await waitUntil(() => {
+          const info = Bun.spawnSync(["ps", "-ww", "-p", pid!, "-o", "pgid=,command="]).stdout.toString().trim();
+          return info.startsWith(initPid + " ") && info.includes(initdb + " -D " + data) && existsSync(path.join(data!, "PG_VERSION"));
+        }, "The real initdb process did not create PG_VERSION");
+        directory = path.dirname(data!);
+        setupGroup = initPid;
+
+        // Hold the real setup group in place so the host exits while initdb is using the directory.
+        process.kill(-setupGroup, "SIGSTOP");
+        if (exitMode === "process.exit") {
+          writeFileSync(trigger, "");
+        } else {
+          const group = Bun.spawnSync(["ps", "-p", String(host.pid), "-o", "pgid="]);
+          expect(Number(group.stdout.toString().trim())).toBe(host.pid);
+          process.kill(-host.pid, "SIGINT");
+        }
+        expect(await host.exited).toBe(0);
+        expect(existsSync(directory)).toBe(true);
+        expect(existsSync(signalSent)).toBe(true);
+        expect(readFileSync(signalSent, "utf8")).toBe(String(-setupGroup));
+        signalFixtureGroup(setupGroup, "SIGCONT");
+        await waitUntil(() => !fixtureGroupIsAlive(initPid), "Real initdb group survived host exit");
+        expect(sharedMemoryCount()).toBe(baseline);
+      }, {
+        binary,
+        detached: true,
+        beforeStart,
+      });
+    } finally {
+      if (setupGroup !== undefined) {
+        // Restore the stopped fixture to a runnable state so it can release its own shared memory.
+        signalFixtureGroup(setupGroup, "SIGINT");
+        signalFixtureGroup(setupGroup, "SIGCONT");
+        await waitUntil(() => !fixtureGroupIsAlive(setupGroup!), "Fixture initdb group is still alive");
+      }
+      if (directory !== undefined) rmSync(directory, { recursive: true, force: true });
+    }
   }, 15_000);
 
   // Catches: SIGTERM exits the host before the owned postmaster is stopped
@@ -428,16 +522,19 @@ describePostgres("owned PostgreSQL server (requires TEAR_POSTGRES)", () => {
     await expect(makeServer({ binary }).start()).rejects.toThrow(/requires an executable initdb beside postgres/);
   });
 
-  // Catches: a setup child inherits the pipes and keeps start and stop pending past the deadline
+  // Catches: setup timeout skips SIGINT or leaves inherited pipes open past the grace period
   test("bounds hung setup commands even when a child holds the pipes", async () => {
     const marker = path.join(root, "sleep-pid");
+    const gotSIGINT = path.join(root, "timeout-sigint");
     const slowVersion = fakeBinary("slow-version", "exec /bin/sleep 41");
     const slowInit = fakeBinary("postgres", "echo 'postgres (PostgreSQL) 16.16'");
     fakeBinary("initdb", [
+      "trap " + shellArg("echo SIGINT > " + shellArg(gotSIGINT)) + " INT",
       "/bin/sleep 41 &",
-      'printf "%s\n" "$!" > ' + shellArg(marker + ".tmp"),
+      "sleeper=$!",
+      'printf "%s\n" "$sleeper" > ' + shellArg(marker + ".tmp"),
       "/bin/mv " + shellArg(marker + ".tmp") + " " + shellArg(marker),
-      "wait",
+      'while kill -0 "$sleeper" 2>/dev/null; do wait "$sleeper"; done',
     ].join("\n"));
     const setupResults = Promise.all([slowVersion, slowInit].map(async (binary) => {
       const server = makeServer({ binary });
@@ -454,9 +551,11 @@ describePostgres("owned PostgreSQL server (requires TEAR_POSTGRES)", () => {
         }),
       ]);
       expect(messages).toEqual([
-        expect.stringMatching(/slow-version.*SIGKILL/),
+        expect.stringMatching(/slow-version.*SIG(?:INT|KILL)/),
         expect.stringMatching(/initdb.*SIGKILL/),
       ]);
+      expect(existsSync(gotSIGINT)).toBe(true);
+      expect(readFileSync(gotSIGINT, "utf8").trim()).toBe("SIGINT");
       const pid = Number(readFileSync(marker, "utf8"));
       await waitUntil(() => !alive(pid), "Fixture sleep process survived the setup timeout");
     } finally {

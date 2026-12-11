@@ -39,9 +39,15 @@ const SOCKET_PORT = 5432;
 const SOCKET_PATH_LIMIT = 100;
 // Ring 3: these deadlines bound host-owned process startup and teardown outside the trial schedule.
 const START_TIMEOUT_MS = 30_000;
+const SETUP_STOP_GRACE_MS = 2_000;
 const STOP_TIMEOUT_MS = 5_000;
 
 type Child = Bun.Subprocess<"ignore", number, number>;
+
+interface SetupCommand {
+  readonly pgid: number;
+  readonly interrupt: (reason: string) => void;
+}
 
 interface RunningServer {
   readonly target: PostgresServerTarget;
@@ -125,11 +131,13 @@ export class PostgresServer {
   private async launch(): Promise<RunningServer> {
     let directory: string | undefined;
     let child: Child | undefined;
+    let setup: SetupCommand | undefined;
+    const trackSetup = (active: SetupCommand | undefined) => {
+      setup = active;
+    };
     const unregisterHostRun = watchHost(
       () => this.stop(),
-      () => {
-        if (directory !== undefined) stopOnExit(child, directory);
-      },
+      () => stopOnExit(child, directory, setup?.pgid),
     );
     try {
       const configured = this.options.binary ?? process.env["TEAR_POSTGRES"];
@@ -142,7 +150,7 @@ export class PostgresServer {
       }
       const initdb = path.join(path.dirname(binary), "initdb");
       const env = childEnv();
-      const banner = (await runCommand([binary, "--version"], env)).trim();
+      const banner = (await runCommand([binary, "--version"], env, trackSetup)).trim();
       const version = /^postgres \(PostgreSQL\) (\d+)/.exec(banner);
       if (version === null || Number(version[1]) < 16) {
         throw new Error("PostgreSQL server: tear requires PostgreSQL 16 or newer; " + binary + " reported " + banner);
@@ -178,6 +186,7 @@ export class PostgresServer {
           "--username=" + ADMIN_USER,
         ],
         env,
+        trackSetup,
       );
       writeFileSync(path.join(datadir, "pg_hba.conf"), "local all all trust\n");
       appendFileSync(path.join(datadir, "postgresql.conf"), `
@@ -235,7 +244,11 @@ deadlock_timeout = '20ms'
   }
 }
 
-async function runCommand(cmd: string[], env: Record<string, string>): Promise<string> {
+async function runCommand(
+  cmd: string[],
+  env: Record<string, string>,
+  trackSetup: (active: SetupCommand | undefined) => void,
+): Promise<string> {
   const child = Bun.spawn({
     cmd,
     env,
@@ -250,23 +263,23 @@ async function runCommand(cmd: string[], env: Record<string, string>): Promise<s
     new Response(child.stdout).text(),
     new Response(child.stderr).text(),
   ]);
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    const deadline = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => {
-        try {
-          // A setup subprocess can keep the pipes open after its parent dies.
-          process.kill(-child.pid, "SIGKILL");
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "ESRCH") {
-            reject(error);
-            return;
-          }
-        }
-        reject(new Error("PostgreSQL server: " + name + " timed out after " + START_TIMEOUT_MS + " ms (SIGKILL)"));
-      }, START_TIMEOUT_MS);
+  let stopping: Promise<never> | undefined;
+  let notifyInterrupted!: (done: Promise<never>) => void;
+  const interrupted = new Promise<never>((resolve) => {
+    notifyInterrupted = resolve;
+  });
+  const interrupt = (reason: string): void => {
+    if (stopping !== undefined) return;
+    stopping = stopSetupGroup(child.pid).then((signal) => {
+      throw new Error("PostgreSQL server: " + name + " " + reason + " (" + signal + ")");
     });
-    const [code, stdout, stderr] = await Promise.race([output, deadline]);
+    notifyInterrupted(stopping);
+  };
+  trackSetup({ pgid: child.pid, interrupt });
+  const timer = setTimeout(() => interrupt("timed out after " + START_TIMEOUT_MS + " ms"), START_TIMEOUT_MS);
+  try {
+    const [code, stdout, stderr] = await Promise.race([output, interrupted]);
+    if (stopping !== undefined) await stopping;
     if (code !== 0) {
       const status = child.signalCode ?? code;
       throw new Error("PostgreSQL server: " + name + " exited with " + status + "\n" + (stdout + stderr).trim());
@@ -274,7 +287,34 @@ async function runCommand(cmd: string[], env: Record<string, string>): Promise<s
     return stdout;
   } finally {
     clearTimeout(timer);
-    await child.exited;
+    try {
+      await child.exited;
+    } finally {
+      trackSetup(undefined);
+    }
+  }
+}
+
+async function stopSetupGroup(pgid: number): Promise<"SIGINT" | "SIGKILL"> {
+  // Real initdb must have time to release its shared memory and clean up its files.
+  signalSetupGroup(pgid, "SIGINT");
+  const deadline = performance.now() + SETUP_STOP_GRACE_MS;
+  while (signalSetupGroup(pgid, 0)) {
+    if (performance.now() >= deadline) {
+      signalSetupGroup(pgid, "SIGKILL");
+      return "SIGKILL";
+    }
+    await Bun.sleep(20);
+  }
+  return "SIGINT";
+}
+
+function signalSetupGroup(pgid: number, signal: NodeJS.Signals | 0): boolean {
+  try {
+    return process.kill(-pgid, signal);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+    return false;
   }
 }
 
@@ -389,9 +429,15 @@ function removeHostHandlers(): void {
 }
 
 // The exit event cannot wait on a promise. Immediate shutdown lets PostgreSQL release its IPC.
-function stopOnExit(child: Child | undefined, directory: string): void {
-  const pidFile = path.join(directory, "data", "postmaster.pid");
+function stopOnExit(child: Child | undefined, directory: string | undefined, setupPgid: number | undefined): void {
   try {
+    if (setupPgid !== undefined) {
+      signalSetupGroup(setupPgid, "SIGINT");
+      // Initdb can still be using the directory. Leave it for the stale-run sweep.
+      return;
+    }
+    if (directory === undefined) return;
+    const pidFile = path.join(directory, "data", "postmaster.pid");
     if (child !== undefined && isRunning(child)) {
       child.kill("SIGQUIT");
       const deadline = performance.now() + STOP_TIMEOUT_MS;
