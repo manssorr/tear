@@ -172,7 +172,9 @@ export class PostgresHost {
     // Before anything else: bad options must not close the previous trial.
     const gatesOptions = postgresGatesOptions({ ...this.options.gates, ...options.gates });
     const running = await this.start();
-    await this.current?.close();
+    // A close can report a timeout. The next trial may proceed only after the old backends exit.
+    await this.current?.close().catch(() => {});
+    await running.server.retryRetiredBackends();
     await running.server.resetDatabase(this.database, this.user);
     // The reset saw no session on the template. Setup is over, so none can come after this.
     await running.template.endTrial();
@@ -370,11 +372,17 @@ class PostgresTrialSession implements PostgresTrial {
     // One time only: the listeners then belong to the next trial.
     // Dropping each connection removes its parked units. Leave the gates available to settle
     // until close() tears them down.
-    return this.aborting ??= this.drop();
+    if (this.aborting !== undefined) return this.aborting;
+    const ending = this.drop();
+    this.aborting = ending.catch(() => {});
+    return ending;
   }
 
   close(): Promise<void> {
-    return (this.closing ??= this.finish());
+    if (this.closing !== undefined) return this.closing;
+    const ending = this.finish();
+    this.closing = ending.catch(() => {});
+    return ending;
   }
 
   private refuseIfEnded(cause?: unknown): void {
@@ -414,11 +422,10 @@ class PostgresTrialSession implements PostgresTrial {
     const disconnected = this.disconnect();
     // With no more units on these connections, a stalled cancel reply must not hold the trial open.
     this.probe.stopInterrupts();
-    try {
-      await Promise.all([disconnected, session]);
-    } finally {
-      this.probe.close();
-    }
+    const results = await Promise.allSettled([disconnected, session]);
+    this.probe.close();
+    const failed = results.find((result) => result.status === "rejected");
+    if (failed !== undefined) throw failed.reason;
   }
 
   private async finish(): Promise<void> {

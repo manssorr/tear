@@ -186,7 +186,7 @@ class RelayConnection {
   /** Ends the gates' wait for that exit. */
   private exited: (() => void) | undefined;
   private readonly gone: () => void;
-  private readonly retire: () => void;
+  private readonly confirmExit: (pid: number) => Promise<void> | undefined;
 
   constructor(
     client: net.Socket,
@@ -196,10 +196,10 @@ class RelayConnection {
     binding: PostgresProxyBinding,
     leaving: (untracked: Promise<void>) => void,
     gone: () => void,
-    retire: () => void,
+    confirmExit: (pid: number) => Promise<void> | undefined,
   ) {
     this.gone = gone;
-    this.retire = retire;
+    this.confirmExit = confirmExit;
     this.client = client;
     this.binding = binding;
     this.leaving = leaving;
@@ -248,6 +248,7 @@ class RelayConnection {
     const phase = this.phase;
     if (phase.kind === "closed") return;
     const upstream = this.upstream();
+    const pid = this.backendPid;
     this.phase = { kind: "closed" };
     if (phase.kind === "relay") {
       phase.asserted?.release?.();
@@ -268,13 +269,14 @@ class RelayConnection {
       if (phase.kind === "relay" && phase.gated !== undefined) this.binding.gates?.locksReleased();
       this.exited?.();
     };
-    if (backendExit === undefined) {
+    const confirmed = backendExit ?? (pid === undefined ? undefined : this.confirmExit(pid));
+    if (confirmed === undefined) {
       released();
     } else {
       // A socket we destroyed cannot tell us the backend exited. Hold choices until the
       // admin connection confirms it, even if the connection had no statement in flight.
-      const pending = backendExit.then(released, () => this.exited?.());
-      if (phase.kind === "relay" && phase.gated !== undefined) {
+      const pending = confirmed.then(released, () => this.exited?.());
+      if (this.exited === undefined && phase.kind === "relay" && phase.gated !== undefined) {
         void this.binding.gates?.track(phase.gated.name + ": retire", pending);
       }
     }
@@ -308,7 +310,7 @@ class RelayConnection {
     const exit = new Promise<void>((resolve) => (this.exited = resolve));
     void this.binding.gates?.track(phase.gated!.name + ": disconnect", exit);
     // No end() here: Bun then closes the socket without a wait for the server. The backend closes it
-    // when it exits, and that is the only sign that its locks are free.
+    // when it exits. The owned server also confirms the exit before releasing the gates.
     phase.upstream.write(buildTerminate());
   }
 
@@ -516,7 +518,7 @@ class RelayConnection {
         canWaitOnLock: submission.canWaitOnLock,
         send,
         fail: () => {
-          if (this.phase === phase && !this.left) this.retire();
+          if (this.phase === phase && !this.left) this.destroy();
         },
       });
     }
@@ -690,7 +692,7 @@ class RelayConnection {
       complete();
       this.sendNext();
     }, () => {
-      if (this.phase === phase) this.retire();
+      if (this.phase === phase) this.destroy();
     });
   }
 
@@ -793,7 +795,11 @@ export class PostgresProxyListener {
         () => {
           if (socketClosed) this.connections.delete(relay);
         },
-        () => this.trackExit(this.retireConnections([relay])),
+        (pid) => {
+          const work = this.retireBackends?.([pid]);
+          if (work !== undefined) this.trackExit(work);
+          return work;
+        },
       );
       this.connections.add(relay);
       // It stays until both legs are gone, so that the end of the trial reaches either one.
@@ -828,16 +834,18 @@ export class PostgresProxyListener {
   /** Refuses new connections, closes both legs, then waits for the backends to exit. */
   async endTrial(): Promise<void> {
     this.binding = undefined;
-    const retired = this.retireConnections([...this.connections]);
-    await Promise.all([retired, ...this.leaving]);
-    if (this.retirementError !== undefined) throw this.retirementError;
+    this.trackExit(this.retireConnections([...this.connections]));
+    await Promise.allSettled(this.leaving);
+    const error = this.retirementError;
+    this.retirementError = undefined;
+    if (error !== undefined) throw error;
   }
 
   /** Ends a backend whose cancel outcome is unknown, so it cannot get any more units. */
   retire(serverId: string): void {
     for (const relay of this.connections) {
       if (String(relay.backendPid) === serverId) {
-        this.trackExit(this.retireConnections([relay]));
+        relay.destroy();
         return;
       }
     }

@@ -112,6 +112,10 @@ export class PostgresServer {
   private readonly options: PostgresServerOptions;
   private lifecycle: Lifecycle = { phase: "idle" };
   private lastReset: Promise<void> = Promise.resolve();
+  private postmaster: Postmaster | undefined;
+  private retirement: { readonly pids: Set<number>; readonly done: Promise<void> } | undefined;
+  private lastRetirement: Promise<void> = Promise.resolve();
+  private readonly unretired = new Set<number>();
 
   constructor(options: PostgresServerOptions = {}) {
     checkPostgresArgs(options.postgresArgs ?? []);
@@ -203,12 +207,45 @@ export class PostgresServer {
     await reset;
   }
 
-  /** Ends the trial's backends, including statements that cannot see a closed socket yet. */
-  async retireBackends(pids: readonly number[]): Promise<void> {
-    if (pids.length === 0) return;
+  /** Collects all retirements from the same turn and uses one admin connection at a time. */
+  retireBackends(pids: readonly number[]): Promise<void> {
+    if (pids.length === 0) return Promise.resolve();
+    if (this.retirement === undefined) {
+      const batch = new Set<number>();
+      const done = this.lastRetirement.then(async () => {
+        // Let the two listeners and the direct query connection add their PIDs first.
+        await new Promise<void>((resolve) => raw.setTimeout(resolve, 0));
+        this.retirement = undefined;
+        try {
+          await this.terminateBackends([...batch]);
+          for (const pid of batch) this.unretired.delete(pid);
+        } catch (error) {
+          for (const pid of batch) this.unretired.add(pid);
+          throw error;
+        }
+      });
+      this.retirement = { pids: batch, done };
+      this.lastRetirement = done.catch(() => {});
+    }
+    for (const pid of pids) this.retirement.pids.add(pid);
+    return this.retirement.done;
+  }
+
+  /** A failed end may have dropped the sockets before its backends exited. */
+  async retryRetiredBackends(): Promise<void> {
+    await this.lastRetirement;
+    try {
+      await this.retireBackends([...this.unretired]);
+    } catch (cause) {
+      throw new Error("tear: the previous PostgreSQL trial could not retire all backends: " + (cause as Error).message, { cause });
+    }
+  }
+
+  private async terminateBackends(pids: readonly number[]): Promise<void> {
     if (pids.some((pid) => !Number.isSafeInteger(pid) || pid <= 0)) {
       throw new Error("PostgreSQL server: invalid backend PID");
     }
+    if (this.postmaster?.exited) return;
     const backends = "FROM pg_stat_activity WHERE backend_type = 'client backend' " +
       "AND pid <> pg_backend_pid() AND pid IN (" + pids.join(", ") + ")";
     const deadline = new AbortController();
@@ -233,6 +270,17 @@ export class PostgresServer {
         }
       }, deadline.signal);
     } catch (error) {
+      if (this.postmaster?.exited) return;
+      const socketCode = ((error as Error).cause as NodeJS.ErrnoException | undefined)?.code;
+      const shuttingDown = error instanceof PostgresServerError && error.code === "57P03";
+      if (shuttingDown || socketCode === "ENOENT" || socketCode === "ECONNREFUSED") {
+        // PostgreSQL can refuse the admin connection before its postmaster exits.
+        while (!deadline.signal.aborted && !this.postmaster?.exited) {
+          await new Promise<void>((resolve) => raw.setTimeout(resolve, RETIRE_POLL_MS));
+        }
+        if (this.postmaster?.exited) return;
+        throw error;
+      }
       deadline.signal.throwIfAborted();
       throw error;
     } finally {
@@ -366,7 +414,7 @@ deadlock_timeout = '${POSTGRES_DEADLOCK_TIMEOUT_MS}ms'
 
       // PostgreSQL parses this setting as a list. Quote the whole private directory as one entry.
       const socketDir = '"' + directory.replaceAll('"', '""') + '"';
-      postmaster = new Postmaster(
+      postmaster = this.postmaster = new Postmaster(
         directory,
         [binary, "-D", datadir, "-c", "unix_socket_directories=" + socketDir, ...(this.options.postgresArgs ?? [])],
         env,
@@ -594,6 +642,7 @@ const HOST_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
 
 const hostRuns = new Set<{ readonly stop: () => Promise<void>; readonly exit: () => void }>();
 let handlingHostSignal = false;
+let signalRepeated = false;
 
 function watchHost(stop: () => Promise<void>, exit: () => void): () => void {
   if (hostRuns.size === 0 && !handlingHostSignal) {
@@ -613,8 +662,12 @@ function onHostExit(): void {
 }
 
 async function onHostSignal(signal: NodeJS.Signals): Promise<void> {
-  if (handlingHostSignal) return;
+  if (handlingHostSignal) {
+    signalRepeated = true;
+    return;
+  }
   handlingHostSignal = true;
+  signalRepeated = false;
   const handledByHost = process.listenerCount(signal) > 1;
   // New servers can register while another server is still starting or stopping.
   while (hostRuns.size > 0) {
@@ -622,8 +675,8 @@ async function onHostSignal(signal: NodeJS.Signals): Promise<void> {
   }
   removeHostHandlers();
   handlingHostSignal = false;
-  // If the host handles this signal, it has already received it.
-  if (!handledByHost) raw.kill(raw.pid, signal);
+  // A once listener can finish and re-send the signal while our drain is still in progress.
+  if ((!handledByHost || signalRepeated) && process.listenerCount(signal) === 0) raw.kill(raw.pid, signal);
 }
 
 function removeHostHandlers(): void {

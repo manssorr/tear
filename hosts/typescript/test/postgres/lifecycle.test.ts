@@ -3,6 +3,8 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node
 import path from "node:path";
 import { Client } from "pg";
 import { postgresServer, type PostgresHost, type PostgresTrial } from "../../src/db/index.ts";
+import { buildPasswordMessage, buildQuery, buildStartupMessage } from "../../src/db/postgres/protocol.ts";
+import { Wire } from "./wire.ts";
 
 const describePostgres = process.env["TEAR_POSTGRES"] ? describe : describe.skip;
 const LOCK_ROW = "SELECT id FROM items WHERE id = 1 FOR UPDATE";
@@ -169,6 +171,110 @@ describePostgres("PostgreSQL trial end", () => {
     expect(await trial.gates.settle()).toMatchObject({ settled: true, pendingIo: [] });
     expect(await appBackends(directory)).not.toContain(pid);
     expect((await holder.query("SELECT id FROM items")).rows).toEqual([{ id: 2 }]);
+  }, 15_000);
+
+  // Catches: a timed-out retirement poisons every later trial or lets the next trial open too soon
+  test.each(["close", "abort"] as const)("can open a new trial after a failed %s", async (end) => {
+    const { trial, directory } = await trialWithRow();
+    await actor(trial);
+    const [pid] = await appBackends(directory);
+    expect(pid).toBeGreaterThan(0);
+
+    process.kill(pid!, "SIGSTOP");
+    try {
+      const began = performance.now();
+      await expect(trial[end]()).rejects.toThrow(/did not exit within 2000 ms/);
+      expect(performance.now() - began).toBeLessThan(3_000);
+      expect(await appBackends(directory)).toEqual([pid!]);
+      await expect(trial[end]()).resolves.toBeUndefined();
+      await expect(host!.trial()).rejects.toThrow(/previous PostgreSQL trial.*could not retire/i);
+    } finally {
+      if (alive(pid!)) process.kill(pid!, "SIGCONT");
+    }
+
+    const next = await host!.trial();
+    expect(await appBackends(directory)).toEqual([]);
+    expect((await (await actor(next)).query("SELECT 2 AS value")).rows).toEqual([{ value: 2 }]);
+    await host!.close();
+  }, 15_000);
+
+  // Catches: end of trial tries to open an admin socket after the owned postmaster exited
+  test.each(["close", "abort", "host.close"] as const)("can call %s after the owned postmaster exits", async (end) => {
+    const { trial, directory, pid } = await trialWithRow();
+    await actor(trial);
+    process.kill(pid, "SIGINT");
+    await until(() => !alive(pid), "the owned postmaster did not exit");
+    if (end === "host.close") await host!.close();
+    else await trial[end]();
+    await host!.close();
+    expect(existsSync(directory)).toBe(false);
+  }, 15_000);
+
+  // Catches: failing many parked units opens more retirement connections than the server can admit
+  test.each(["trial.abort", "gates.abort"] as const)("ends 40 parked statements at %s", async (end) => {
+    host = postgresServer({
+      gates: { quietWindowMs: 0 },
+      postgresArgs: ["-c", "max_connections=45", "-c", "log_statement=all"],
+    });
+    const trial = await host.trial();
+    const { directory } = await locate(trial);
+    const actors: Client[] = [];
+    for (let i = 0; i < 40; i++) actors.push(await actor(trial));
+    const control = await observer(directory);
+    expect(await appBackends(directory)).toHaveLength(40);
+
+    trial.gates.pause();
+    const parked = actors.map((client) => client.query("SELECT 1"));
+    for (const query of parked) void query.catch(() => {});
+    await until(async () => (await trial.gates.settle()).pendingIo.length === 40, "the 40 statements did not park");
+
+    const log = path.join(directory, "postgres.log");
+    const before = readFileSync(log, "utf8").length;
+    const began = performance.now();
+    if (end === "gates.abort") trial.gates.abort();
+    await trial.abort();
+    for (const query of parked) await expect(query).rejects.toThrow(/connection terminated/i);
+    expect(performance.now() - began).toBeLessThan(3_000);
+    const { rows } = await control.query("SELECT pid FROM pg_stat_activity WHERE usename = 'app'");
+    expect(rows).toEqual([]);
+    expect(readFileSync(log, "utf8").slice(before).match(/SELECT pg_terminate_backend\(pid\)/g)).toHaveLength(1);
+    expect((await host.trial()).url).toBe(trial.url);
+  }, 15_000);
+
+  // Catches: a fatal proxy reply reports a lock release while the backend still holds its locks
+  test("keeps a fatal connection tracked while its backend exits", async () => {
+    const { trial, directory } = await trialWithRow();
+    const { port, username, password, pathname } = new URL(trial.url);
+    const wire = await Wire.connect(Number(port));
+    let stopped: number | undefined;
+    try {
+      wire.send(buildStartupMessage([["user", username], ["database", pathname.slice(1)]]));
+      expect((await wire.next()).type).toBe("R");
+      wire.send(buildPasswordMessage(password));
+      while ((await wire.next()).type !== "Z") {}
+      wire.send(buildQuery("BEGIN; " + LOCK_ROW));
+      while ((await wire.next()).type !== "Z") {}
+      const [pid] = await appBackends(directory);
+      expect(pid).toBeGreaterThan(0);
+      trial.gates.pause();
+      process.kill(pid!, "SIGSTOP");
+      stopped = pid;
+
+      // FunctionCall is unsupported. The proxy has to close while the backend holds a lock.
+      wire.send(Buffer.from([0x46, 0, 0, 0, 4]));
+      expect((await wire.next()).type).toBe("E");
+      expect(await wire.nextOrClose()).toBeNull();
+      expect(await trial.gates.settle()).toMatchObject({ settled: false, pendingIo: ["c1: retire"] });
+      expect(await appBackends(directory)).toEqual([pid!]);
+      process.kill(pid!, "SIGCONT");
+      stopped = undefined;
+      trial.gates.resume();
+      expect(await trial.gates.settle()).toMatchObject({ settled: true, pendingIo: [] });
+      expect(await appBackends(directory)).toEqual([]);
+    } finally {
+      if (stopped !== undefined && alive(stopped)) process.kill(stopped, "SIGCONT");
+      wire.destroy();
+    }
   }, 15_000);
 
   // Catches: a second end call throws or reopens a closed trial

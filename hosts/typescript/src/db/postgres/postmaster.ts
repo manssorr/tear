@@ -23,6 +23,7 @@ const EXITED = "postmaster-exited";
 export class Postmaster {
   private readonly guard: Bun.Subprocess<"pipe", "pipe", "inherit">;
   private readonly directory: string;
+  private childPid: number | undefined;
   private stopping: Promise<void> | undefined;
 
   constructor(directory: string, cmd: string[], env: Record<string, string>) {
@@ -57,12 +58,17 @@ export class Postmaster {
     const pid = reply.trim();
     if (!/^[1-9]\d*$/.test(pid)) throw new Error("PostgreSQL server: the postmaster guard did not start postgres");
     this.guard.unref();
-    return Number(pid);
+    return this.childPid = Number(pid);
   }
 
   get running(): boolean {
-    return this.guard.exitCode === null && this.guard.signalCode === null &&
-      !existsSync(path.join(this.directory, EXITED));
+    return this.guard.exitCode === null && this.guard.signalCode === null && !this.exited;
+  }
+
+  /** A failed guard alone does not prove its postmaster exited. */
+  get exited(): boolean {
+    return existsSync(path.join(this.directory, EXITED)) ||
+      (this.childPid !== undefined && pidGone(this.childPid));
   }
 
   stop(): Promise<void> {
@@ -98,14 +104,17 @@ export function sweepRuns(root: string): void {
       const datadir = path.join(directory, "data");
       if (existsSync(datadir) && !lstatSync(datadir).isDirectory()) continue;
       const pidFile = path.join(datadir, "postmaster.pid");
+      let postmasterPid: number | undefined;
       if (existsSync(pidFile)) {
         if (!lstatSync(pidFile).isFile()) continue;
         const pid = readFileSync(pidFile, "utf8").split("\n")[0]!;
         if (!/^[1-9]\d*$/.test(pid) || !pidGone(Number(pid))) continue;
+        postmasterPid = Number(pid);
       }
       // Also covers an initdb that was still running when its host died before postmaster.pid.
       const open = Bun.spawnSync([lsof, "-t", "+D", directory], { timeout: 2_000 });
       if (open.exitCode !== 1 || open.stdout.length > 0 || open.stderr.length > 0) continue;
+      if (postmasterPid !== undefined) removeSharedMemory(directory, postmasterPid);
       rmSync(directory, { recursive: true, force: true });
     } catch {
       // A guard or another sweep can remove a run while this sweep is looking at it.
@@ -125,8 +134,13 @@ function pidGone(pid: number): boolean {
 /** Removes only the System V segment named for this exact postmaster in its own pid file. */
 function removeSharedMemory(directory: string, pid: number): void {
   const file = path.join(directory, "data", "postmaster.pid");
-  if (!existsSync(file)) return;
-  const lines = readFileSync(file, "utf8").split("\n");
+  let lines: string[];
+  try {
+    lines = readFileSync(file, "utf8").split("\n");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw error;
+  }
   if (lines[0] !== String(pid) || lines[1] !== path.join(directory, "data")) return;
   const [key, id] = (lines[6] ?? "").trim().split(/\s+/);
   if (!/^\d+$/.test(id ?? "") || !/^-?\d+$/.test(key ?? "")) return;
@@ -150,7 +164,12 @@ async function guardPostmaster(directory: string, cmd: string[]): Promise<void> 
   let stop!: () => void;
   const stopping = new Promise<void>((resolve) => { stop = resolve; });
   const checkRequest = () => {
-    if (readFileSync(request, "utf8") !== "") stop();
+    try {
+      if (readFileSync(request, "utf8") !== "") stop();
+    } catch {
+      // The watched path can disappear while the postmaster is still running.
+      stop();
+    }
   };
   const watcher = watch(request, checkRequest);
   process.stdin.once("end", stop);
@@ -161,7 +180,12 @@ async function guardPostmaster(directory: string, cmd: string[]): Promise<void> 
   const log = openSync(path.join(directory, "postgres.log"), "w", 0o600);
   try {
     const child = Bun.spawn({ cmd, stdin: "ignore", stdout: log, stderr: log });
-    const exited = child.exited.then(() => writeFileSync(path.join(directory, EXITED), ""));
+    const exited = child.exited.then(() => {
+      removeSharedMemory(directory, child.pid);
+      if (existsSync(directory)) writeFileSync(path.join(directory, EXITED), "");
+    });
+    // The host can stay alive after an unexpected postmaster exit. Report any cleanup error at stop.
+    void exited.catch(() => {});
     try {
       writeSync(1, String(child.pid) + "\n");
       await stopping;
@@ -174,7 +198,6 @@ async function guardPostmaster(directory: string, cmd: string[]): Promise<void> 
         if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
       }
       await exited;
-      if (child.signalCode === "SIGKILL") removeSharedMemory(directory, child.pid);
     }
   } finally {
     closeSync(log);
