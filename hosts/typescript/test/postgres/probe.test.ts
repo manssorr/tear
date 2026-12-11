@@ -1,7 +1,14 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
+import net from "node:net";
+import path from "node:path";
 import { connectPostgres, PostgresServerError, type PostgresClient } from "../../src/db/postgres/client.ts";
-import { scopedLockProbe, trackedWaits, type ScopedLockProbe } from "../../src/db/postgres/probe.ts";
+import {
+  CancelOutcomeUnknownError,
+  scopedLockProbe,
+  trackedWaits,
+  type ScopedLockProbe,
+} from "../../src/db/postgres/probe.ts";
 import { PostgresServer, type PostgresServerTarget } from "../../src/db/postgres/server.ts";
 
 const POSTGRES = process.env["TEAR_POSTGRES"];
@@ -105,6 +112,67 @@ describePostgres("PostgreSQL lock probe against an owned server (requires TEAR_P
    */
   function within(ended: Promise<unknown>): Promise<unknown> {
     return Promise.race([ended, Bun.sleep(2_000)]);
+  }
+
+  interface Relay {
+    readonly socketPath: string;
+    /** Resolves when the first cancel arrived and was kept back. */
+    readonly held: Promise<void>;
+    /** The number of cancels the probe sent. */
+    cancels(): number;
+    /** Gives the first cancel to the server now. */
+    deliver(): void;
+    close(): void;
+  }
+
+  /**
+   * A relay in front of the server's socket that keeps the first `pg_cancel_backend` back, as a slow
+   * server would. With "drop" it also ends the probe's side, so the reply is lost.
+   */
+  async function cancelRelay(onHeld: "keep" | "drop"): Promise<Relay> {
+    const socketPath = path.join(root, "relay-" + onHeld + ".sock");
+    const sockets: net.Socket[] = [];
+    let cancels = 0;
+    let deliver = (): void => {};
+    let arrived!: () => void;
+    const held = new Promise<void>((resolve) => {
+      arrived = resolve;
+    });
+    const listener = net.createServer((probeSide) => {
+      const serverSide = net.connect({ path: target.socketPath });
+      sockets.push(probeSide, serverSide);
+      probeSide.on("error", () => {});
+      serverSide.on("error", () => {});
+      serverSide.on("data", (chunk) => {
+        if (!probeSide.destroyed) probeSide.write(chunk);
+      });
+      serverSide.on("close", () => probeSide.destroy());
+      probeSide.on("data", (chunk) => {
+        if (chunk.includes("pg_cancel_backend") && ++cancels === 1) {
+          deliver = () => void serverSide.write(chunk);
+          if (onHeld === "drop") probeSide.destroy();
+          arrived();
+          return;
+        }
+        serverSide.write(chunk);
+      });
+    });
+    await new Promise<void>((resolve) => listener.listen(socketPath, resolve));
+    return {
+      socketPath,
+      held,
+      cancels: () => cancels,
+      deliver: () => deliver(),
+      close() {
+        for (const socket of sockets) socket.destroy();
+        listener.close();
+      },
+    };
+  }
+
+  /** The SQLSTATE a cancelled statement ended with, while its lock is still held. */
+  async function codeOf(ended: Promise<unknown>): Promise<string | undefined> {
+    return ((await within(ended)) as PostgresServerError | undefined)?.code;
   }
 
   beforeAll(async () => {
@@ -334,5 +402,110 @@ describePostgres("PostgreSQL lock probe against an owned server (requires TEAR_P
 
     await expect(probe.snapshot()).rejects.toThrow("closed");
     expect(await monitorCount()).toBe(0);
+  });
+
+  // Catches: a cancel queued before untrack is still sent after it
+  test("does not send a queued cancel for a session that was untracked", async () => {
+    const holder = await session();
+    const waiter = await session();
+    await probe.track(waiter.pid);
+    await holder.client.query("BEGIN; " + LOCK_ROW);
+    const blocked = failureOf(waiter.client.query(LOCK_ROW));
+    await untilBlocked(waiter.pid);
+
+    const ahead = probe.snapshot();
+    const cancel = probe.interrupt(waiter.pid);
+    await probe.untrack(waiter.pid);
+    await ahead;
+    expect(await cancel).toBe("not sent");
+    // A cancel that was sent has time to arrive.
+    await Bun.sleep(100);
+
+    await holder.client.query("COMMIT");
+    expect(await blocked).toBeNull();
+  });
+
+  // Catches: a queued cancel that only asks whether the id is tracked, so it hits a new registration
+  test("does not send a queued cancel to a later registration of the same id", async () => {
+    const holder = await session();
+    const waiter = await session();
+    await probe.track(waiter.pid);
+    await holder.client.query("BEGIN; " + LOCK_ROW);
+    const blocked = failureOf(waiter.client.query(LOCK_ROW));
+    await untilBlocked(waiter.pid);
+
+    const ahead = probe.snapshot();
+    const cancel = probe.interrupt(waiter.pid);
+    const gone = probe.untrack(waiter.pid);
+    const again = probe.track(waiter.pid);
+    await Promise.all([ahead, gone, again]);
+    expect(await cancel).toBe("not sent");
+    await Bun.sleep(100);
+
+    await holder.client.query("COMMIT");
+    expect(await blocked).toBeNull();
+  });
+
+  // Catches: untrack that returns while a sent cancel can still arrive
+  test("untrack and a new track wait for a cancel that was already sent", async () => {
+    const relay = await cancelRelay("keep");
+    const relayed = scopedLockProbe({ socketPath: relay.socketPath, user: target.user });
+    try {
+      const holder = await session();
+      const waiter = await session();
+      await relayed.track(waiter.pid);
+      await holder.client.query("BEGIN; " + LOCK_ROW);
+      const blocked = failureOf(waiter.client.query(LOCK_ROW));
+      await untilBlocked(waiter.pid);
+      const cancel = relayed.interrupt(waiter.pid);
+      await relay.held;
+
+      const returned: string[] = [];
+      const calls = [
+        relayed.untrack(waiter.pid).then(() => returned.push("untrack")),
+        relayed.untrack(waiter.pid).then(() => returned.push("second untrack")),
+        relayed.track(waiter.pid).then(() => returned.push("track")),
+      ];
+      await Bun.sleep(50);
+      expect(returned).toEqual([]);
+
+      relay.deliver();
+      expect(await cancel).toBe("sent");
+      await Promise.all(calls);
+      expect(await codeOf(blocked)).toBe("57014");
+      await holder.client.query("COMMIT");
+    } finally {
+      relayed.close();
+      relay.close();
+    }
+  });
+
+  // Catches: a retry that sends a second cancel while the first can still arrive, on a later unit
+  test("does not send a cancel again when its reply is lost", async () => {
+    const relay = await cancelRelay("drop");
+    const relayed = scopedLockProbe({ socketPath: relay.socketPath, user: target.user });
+    try {
+      const holder = await session();
+      const waiter = await session();
+      await relayed.track(waiter.pid);
+      await holder.client.query("BEGIN; " + LOCK_ROW);
+      const blocked = failureOf(waiter.client.query(LOCK_ROW));
+      await untilBlocked(waiter.pid);
+
+      const error = await failureOf(relayed.interrupt(waiter.pid));
+      expect(error).toBeInstanceOf(CancelOutcomeUnknownError);
+      expect((error as Error).message).toContain("outcome unknown");
+      expect(relay.cancels()).toBe(1);
+      // The next call opens a new monitor. The statement still waits: nothing cancelled it.
+      expect([...(await relayed.snapshot()).waiting]).toEqual([waiter.pid]);
+
+      // The first cancel is still alive. It ends whatever runs on the backend when it arrives.
+      relay.deliver();
+      expect(await codeOf(blocked)).toBe("57014");
+      await holder.client.query("COMMIT");
+    } finally {
+      relayed.close();
+      relay.close();
+    }
   });
 });

@@ -9,15 +9,44 @@
  * `interrupt` is `pg_cancel_backend`. Unlike the MySQL `KILL QUERY`, the cancelled statement aborts
  * its transaction and releases all of its locks at once, as a PostgreSQL `lock_timeout` does. The
  * call resolves only when the function returned: a unit sent earlier can be cancelled instead.
+ *
+ * A cancel hits whatever its backend runs when it arrives, so it is bound to one registration of
+ * that backend and is sent at most once. A snapshot only reads, so it can run again on a new
+ * monitor when the old one died.
  */
 import { connectPostgres, PostgresServerError, type PostgresClient } from "./client.ts";
 import type { LockProbe, LockSnapshot } from "../types.ts";
 
+/** The reply to a sent cancel was lost: the server may still run it, now or later. */
+export class CancelOutcomeUnknownError extends Error {
+  override readonly name = "CancelOutcomeUnknownError";
+
+  constructor(serverId: string, cause: unknown) {
+    super(`scopedLockProbe: cancel of backend ${serverId}: outcome unknown, the reply was lost`, { cause });
+  }
+}
+
 export interface ScopedLockProbe extends LockProbe {
-  /** Starts watching a backend (its process id, as a string). */
+  /**
+   * Starts watching a backend (its process id, as a string), as a new registration. It resolves when
+   * no cancel sent for an earlier registration of the id can still arrive: wait for it before the
+   * session gets a statement.
+   */
   track(serverId: string): Promise<void>;
-  /** Stops watching it (the session closed). */
-  untrack(serverId: string): void;
+  /**
+   * Stops watching it (the session closed). A cancel not yet sent is dropped at once. It resolves
+   * when a cancel already sent has been answered, or its reply was lost.
+   */
+  untrack(serverId: string): Promise<void>;
+  /**
+   * Cancels the statement of a tracked backend. "not sent" means that the registration ended before
+   * the cancel's turn came, so nothing was cancelled.
+   *
+   * It rejects with `CancelOutcomeUnknownError` when the reply is lost. The cancel is not sent
+   * again, and the server may still run it later, on whatever the backend runs then: the caller must
+   * fail the trial and send that backend no further unit.
+   */
+  interrupt(serverId: string): Promise<"sent" | "not sent">;
 }
 
 export interface ScopedLockProbeOptions {
@@ -37,7 +66,7 @@ const LOCK_WAITS = "SELECT pid, pg_blocking_pids(pid) FROM pg_stat_activity WHER
  */
 export function trackedWaits(
   rows: ReadonlyArray<readonly (string | null)[]>,
-  tracked: ReadonlySet<string>,
+  tracked: Pick<ReadonlySet<string>, "has">,
 ): LockSnapshot {
   const waiting = new Set<string>();
   const edges: Array<readonly [string, string]> = [];
@@ -59,7 +88,10 @@ export function scopedLockProbe(options: ScopedLockProbeOptions): ScopedLockProb
 
 class ScopedProbe implements ScopedLockProbe {
   private readonly options: ScopedLockProbeOptions;
-  private readonly tracked = new Set<string>();
+  /** Backend id to its registration: a new value for each `track`. */
+  private readonly tracked = new Map<string, symbol>();
+  /** The last cancel written to the monitor. Operations run one at a time, so no other is on the way. */
+  private cancel: { readonly serverId: string; readonly answered: Promise<void> } | undefined;
   /** The open monitor, if there is one. */
   private monitor: PostgresClient | undefined;
   /** The end of the queue of monitor operations; undefined once `close` was called. */
@@ -72,25 +104,50 @@ class ScopedProbe implements ScopedLockProbe {
   async track(serverId: string): Promise<void> {
     // The id goes into SQL text, so only digits can ever be tracked.
     if (!BACKEND_ID.test(serverId)) throw new Error(`scopedLockProbe: "${serverId}" is not a backend id`);
-    this.tracked.add(serverId);
+    this.tracked.set(serverId, Symbol());
+    await this.sentCancel(serverId);
   }
 
-  untrack(serverId: string): void {
+  untrack(serverId: string): Promise<void> {
     this.tracked.delete(serverId);
+    return this.sentCancel(serverId);
   }
 
   snapshot(): Promise<LockSnapshot> {
-    return this.operation(async (monitor) => {
-      const [result] = await monitor.query(LOCK_WAITS);
-      return trackedWaits(result!.rows, this.tracked);
+    return this.operation(async () => {
+      const monitor = await this.open();
+      try {
+        return await this.read(monitor);
+      } catch (error) {
+        // A server error means the monitor is alive and answered. Anything else is its connection
+        // dying, so open it again and read one more time.
+        if (error instanceof PostgresServerError) throw error;
+        await this.drop(monitor);
+        return this.read(await this.open());
+      }
     });
   }
 
-  async interrupt(serverId: string): Promise<void> {
-    if (!this.tracked.has(serverId)) {
+  async interrupt(serverId: string): Promise<"sent" | "not sent"> {
+    const registration = this.tracked.get(serverId);
+    if (registration === undefined) {
       throw new Error(`scopedLockProbe: does not track "${serverId}", so does not cancel it`);
     }
-    await this.operation((monitor) => monitor.query("SELECT pg_cancel_backend(" + serverId + ")"));
+    return this.operation(async () => {
+      const monitor = await this.open();
+      // No await between this check and the write: an `untrack` finds one or the other.
+      if (this.tracked.get(serverId) !== registration) return "not sent";
+      const reply = monitor.query("SELECT pg_cancel_backend(" + serverId + ")");
+      this.cancel = { serverId, answered: reply.then(ignore, ignore) };
+      try {
+        await reply;
+      } catch (error) {
+        if (error instanceof PostgresServerError) throw error;
+        await this.drop(monitor);
+        throw new CancelOutcomeUnknownError(serverId, error);
+      }
+      return "sent";
+    });
   }
 
   close(): void {
@@ -101,29 +158,33 @@ class ScopedProbe implements ScopedLockProbe {
     void tail.then(() => this.monitor?.close());
   }
 
+  /** Resolves when the cancel sent for this id, if there is one, was answered or lost. */
+  private sentCancel(serverId: string): Promise<void> {
+    return this.cancel?.serverId === serverId ? this.cancel.answered : Promise.resolve();
+  }
+
   /** Runs one monitor operation after the ones before it. */
-  private operation<T>(work: (monitor: PostgresClient) => Promise<T>): Promise<T> {
+  private operation<T>(work: () => Promise<T>): Promise<T> {
     if (this.tail === undefined) return Promise.reject(new Error(CLOSED));
-    const result = this.tail.then(() => this.attempt(work));
-    this.tail = result.catch(() => {});
+    const result = this.tail.then(work);
+    this.tail = result.catch(ignore);
     return result;
   }
 
-  private async attempt<T>(work: (monitor: PostgresClient) => Promise<T>): Promise<T> {
-    const monitor = (this.monitor ??= await this.connect());
-    try {
-      return await work(monitor);
-    } catch (error) {
-      // A server error means the monitor is alive and answered. Anything else is its connection
-      // dying, so open it again and retry one time.
-      if (error instanceof PostgresServerError) throw error;
-      this.monitor = undefined;
-      await monitor.close();
-      return work((this.monitor = await this.connect()));
-    }
+  private async open(): Promise<PostgresClient> {
+    return (this.monitor ??= await connectPostgres({ ...this.options, database: "postgres" }));
   }
 
-  private connect(): Promise<PostgresClient> {
-    return connectPostgres({ ...this.options, database: "postgres" });
+  /** Forgets a monitor that died, so that the next use opens a new one. */
+  private async drop(monitor: PostgresClient): Promise<void> {
+    this.monitor = undefined;
+    await monitor.close();
+  }
+
+  private async read(monitor: PostgresClient): Promise<LockSnapshot> {
+    const [result] = await monitor.query(LOCK_WAITS);
+    return trackedWaits(result!.rows, this.tracked);
   }
 }
+
+function ignore(): void {}
