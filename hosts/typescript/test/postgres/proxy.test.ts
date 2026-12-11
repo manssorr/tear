@@ -969,3 +969,72 @@ describe("PostgreSQL extended relay against a scripted peer", () => {
     });
   });
 });
+
+describe("PostgreSQL timeout re-assert on the wire", () => {
+  const set = "SET lock_timeout = '50ms'";
+  const select = "SELECT 1";
+
+  // Catches: a later unit passes an in-flight re-assert, or its ReadyForQuery leaks to the client
+  test("holds a unit queued while the re-assert is at the server", async () => {
+    await withPeer(async (client, peer, _socket, gates) => {
+      client.send(Buffer.concat([buildQuery(set), buildQuery(select)]));
+      expect(await readPeerQuery(peer)).toBe(set);
+      peer.send(buildReadyForQuery("T"));
+      expect((await client.next()).type).toBe("Z");
+      expect(await readPeerQuery(peer)).toMatch(/^SET lock_timeout = 0;/);
+
+      client.send(buildQuery("SELECT 2"));
+      const next = readPeerQuery(peer);
+      expect(await Promise.race([next, Bun.sleep(50).then(() => "held")])).toBe("held");
+      expect(gates.takeEvents().map(({ data }) => data.sql)).toEqual([set, set]);
+
+      peer.send(Buffer.concat([
+        COMMAND_COMPLETE,
+        buildReadyForQuery("T"),
+        buildParameterStatus("application_name", "app"),
+      ]));
+      expect(await next).toBe(select);
+      const status = await client.next();
+      expect(status.type).toBe("S");
+      expect(readParameterStatus(status.body)).toEqual(["application_name", "app"]);
+      peer.send(buildReadyForQuery("T"));
+      expect((await client.next()).type).toBe("Z");
+      expect(await readPeerQuery(peer)).toBe("SELECT 2");
+    });
+  });
+
+  // Catches: the mark is lost in an aborted transaction or the assert runs before it recovers
+  test("defers the re-assert until ROLLBACK TO restores transaction status", async () => {
+    await withPeer(async (client, peer) => {
+      const rollback = "ROLLBACK TO SAVEPOINT a";
+      client.send(Buffer.concat([buildQuery(set), buildQuery(rollback), buildQuery(select)]));
+      expect(await readPeerQuery(peer)).toBe(set);
+      peer.send(buildReadyForQuery("E"));
+      expect(await readPeerQuery(peer)).toBe(rollback);
+      peer.send(buildReadyForQuery("T"));
+      expect(await readPeerQuery(peer)).toMatch(/^SET lock_timeout = 0;/);
+      peer.send(buildReadyForQuery("T"));
+      expect(await readPeerQuery(peer)).toBe(select);
+    });
+  });
+
+  // Catches: a literal for an unwatched setting adds an upstream round trip
+  test("sends only one assert for extended set_config on an unwatched setting", async () => {
+    await withPeer(async (client, peer) => {
+      // withPeer already read and answered the one startup assert.
+      client.send(Buffer.concat([
+        buildParse("", "SELECT set_config('app.audit', $1, true)"),
+        buildBind("", "", { values: [Buffer.from("on")] }),
+        buildExecute(""),
+        buildSync(),
+        buildQuery(select),
+      ]));
+      expect(await readPeerTypes(peer, 4)).toBe("PBES");
+      peer.send(buildReadyForQuery("I"));
+      const after = await readPeerQuery(peer);
+      const asserts = 1 + Number(after.startsWith("SET lock_timeout = 0;"));
+      expect(asserts).toBe(1);
+      expect(after).toBe(select);
+    });
+  });
+});

@@ -506,3 +506,29 @@ function endsTransaction(sql: string): boolean {
 }
 
 export const postgresDialect: SqlDialect = { summarizeSql, canWaitOnLock, endsTransaction };
+
+export const WATCHED_TIMEOUTS: ReadonlySet<string> = new Set([
+  "lock_timeout",
+  "statement_timeout",
+  "idle_in_transaction_session_timeout",
+  "idle_session_timeout",
+  "transaction_timeout",
+]);
+
+export function watchedTimeout(name: string): boolean {
+  return WATCHED_TIMEOUTS.has(name.toLowerCase().replaceAll("-", "_"));
+}
+
+const TIMEOUT_TRIGGER_VERBS = new Set(["SET", "RESET", "DISCARD"]);
+
+/** True when the statement must be followed by an assert of the watched timeouts. */
+export function isTimeoutTrigger(tokens: readonly SqlToken[]): boolean {
+  if (TIMEOUT_TRIGGER_VERBS.has(upper(tokens[0]))) return true;
+  return tokens.some((token, at) => {
+    if (!isName(token) || nameOf(token) !== "set_config" || !isPunct(tokens[at + 1], "(")) return false;
+    const name = tokens[at + 2];
+    // A backslash can encode part of a setting's name in an escape string.
+    return name?.kind !== "string" || !isPunct(tokens[at + 3], ",") ||
+      name.text.includes("\\") || watchedTimeout(name.text);
+  });
+}
