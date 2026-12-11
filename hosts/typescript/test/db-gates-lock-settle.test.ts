@@ -65,13 +65,16 @@ function scriptedProbe(clock: FakeClock) {
   let calls = 0;
   let version = 0;
   const seen = new Map<number, number>();
+  let interrupted: number | undefined;
   const probe: LockProbe = {
     snapshot: async () => {
       if (!seen.has(version)) seen.set(version, clock.now());
       const reversed = swapping && ++calls % 2 === 0;
       return { waiting: new Set(waiting), edges: reversed ? [...edges].reverse() : [...edges] };
     },
-    interrupt: async () => {},
+    interrupt: async () => {
+      interrupted ??= clock.now();
+    },
     close: () => {},
   };
   return {
@@ -87,6 +90,8 @@ function scriptedProbe(clock: FakeClock) {
       swapping = true;
     },
     seenAt: (graph: number): number => seen.get(graph)!,
+    /** The fake time of the first interrupt, or undefined while there is none. */
+    interruptedAt: (): number | undefined => interrupted,
   };
 }
 
@@ -530,6 +535,96 @@ describe("DbGates lockSettleMs", () => {
         expect(settle.outcome).toBeUndefined();
         await t.show(["a", "c"], CYCLE);
         expect(settle.outcome).toMatchObject({ settled: false, reason: "io" });
+      }),
+    TIMEOUT,
+  );
+});
+
+describe("DbGates lockSettleMs with nothing parked", () => {
+  const LONG = 100;
+
+  /** The one waiter is not interrupted up to the millisecond before `time`, and is at `time`. */
+  async function expectInterruptedAt(t: Trial, time: number): Promise<void> {
+    await t.clock.to(time - 1);
+    expect(t.lock.interruptedAt()).toBeUndefined();
+    await t.clock.to(time);
+    expect(t.lock.interruptedAt()).toBe(time);
+  }
+
+  test(
+    "a lone waiter is not stuck before lockSettleMs",
+    () =>
+      // Catches: the waiter is timed out before a later statement can close a deadlock cycle
+      inRounds({ lockSettleMs: LONG }, async (t) => {
+        const waiter = t.submit(t.a);
+        await t.clock.to(t.clock.now());
+        const seen = await t.show(["a"]);
+        await expectInterruptedAt(t, seen + LONG);
+        expect(waiter.handle.timedOut()).toBe(true);
+      }),
+    TIMEOUT,
+  );
+
+  test(
+    "with lockSettleMs 0 a lone waiter is stuck at the snapshot that shows it",
+    () =>
+      // Catches: the hold applies without the option, so MySQL waits too
+      inRounds({ lockSettleMs: 0 }, async (t) => {
+        t.submit(t.a);
+        await t.clock.to(t.clock.now());
+        const seen = await t.show(["a"]);
+        expect(t.lock.interruptedAt()).toBe(seen);
+      }),
+    TIMEOUT,
+  );
+
+  test(
+    "a wait graph that keeps changing defers the stuck decision for ioDeadlineMs at most",
+    () =>
+      // Catches: each change restarts the settle time and nothing bounds the hold
+      inRounds({ lockSettleMs: LONG, ioDeadlineMs: BUDGET }, async (t) => {
+        t.submit(t.a);
+        await t.clock.to(t.clock.now());
+        const first = await t.show(["a"], [["a", "c"]]);
+        for (let time = first + 10; time < first + BUDGET; time += 10) {
+          await t.clock.to(time);
+          t.lock.report(["a"], [["a", (time - first) % 20 === 0 ? "c" : "d"]]);
+        }
+        await expectInterruptedAt(t, first + BUDGET);
+      }),
+    TIMEOUT,
+  );
+
+  test(
+    "a release gives the next stuck decision a full hold",
+    () =>
+      // Catches: the start of the hold is kept across a release, so the next hold ends early
+      inRounds({ lockSettleMs: LONG, ioDeadlineMs: BUDGET }, async (t) => {
+        t.submit(t.a);
+        await t.clock.to(t.clock.now());
+        const first = await t.show(["a"]);
+        const second = t.submit(t.b);
+        await expectSentAt(t, second, first + LONG);
+        const both = await t.show(["a", "b"]);
+        await expectInterruptedAt(t, both + LONG);
+      }),
+    TIMEOUT,
+  );
+
+  test(
+    "a completion gives the next stuck decision a full hold",
+    () =>
+      // Catches: the start of the hold is kept across a completion, so the next hold ends early
+      inRounds({ lockSettleMs: LONG, ioDeadlineMs: BUDGET }, async (t) => {
+        // Not gated: no release comes into play, only the completion of one of two waiters.
+        const first = t.submit(t.a, { gated: false });
+        t.submit(t.b, { gated: false });
+        await t.clock.to(t.clock.now());
+        const seen = await t.show(["a", "b"]);
+        await t.clock.to(seen + 60);
+        first.handle.done();
+        const next = await t.show(["b"]);
+        await expectInterruptedAt(t, next + LONG);
       }),
     TIMEOUT,
   );

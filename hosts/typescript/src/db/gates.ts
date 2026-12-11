@@ -66,6 +66,10 @@ export interface DbGatesOptions extends StepSchedulerOptions {
    * the server picks the same victim, the closer, on a replay (spike 09). It is in the host
    * (Ring 3), because only the gates choose when the next statement goes to the server.
    *
+   * With nothing parked, the gates also end no waiter as a lock-wait timeout, and report no stuck
+   * wait, until this time has passed. A statement that the app sends in that time can still close a
+   * deadlock cycle. This hold ends after `ioDeadlineMs` at most, however the wait graph changes.
+   *
    * A wait graph that keeps changing would hold a statement for ever, so the hold has one deadline
    * of `ioDeadlineMs` from the first time it blocks a release: past it, settle reports no-quiet.
    * With a wait-for cycle at the deadline, the deadline moves one time, `deadlockGraceMs` later.
@@ -229,6 +233,8 @@ export class DbGatesCore implements HostScheduler {
   private lockWaiters: ReadonlySet<GatedItem> = new Set();
   private lockEdges: ReadonlySet<string> = new Set();
   private lockChangedAt = 0;
+  /** When `lockSettleMs` first deferred a stuck decision since the last release or completion. */
+  private stuckHeldSince: number | null = null;
   private tornDown = false;
   private aborted = false;
   private stalled = false;
@@ -345,6 +351,7 @@ export class DbGatesCore implements HostScheduler {
    */
   beginStep(): void {
     for (const conn of this.conns) conn.seq = 0;
+    this.stuckHeldSince = null;
     this.lastEdges = [];
     this.cycle = false;
     this.cycleSince = null;
@@ -633,6 +640,7 @@ export class DbGatesCore implements HostScheduler {
     item.state = "done";
     item.waiting = false;
     item.waitingSince = null;
+    this.stuckHeldSince = null;
     if (item.conn.inflight === item) item.conn.inflight = null;
     this.completionGen++;
     // A transaction end (as the dialect sees it) or a failed statement (a deadlock rolls the
@@ -792,6 +800,17 @@ export class DbGatesCore implements HostScheduler {
         const item = parked.find((candidate) => candidate.id === chosen.id)!;
         this.release(item);
         continue;
+      }
+      // Nothing is parked, but the statement that closes a deadlock cycle may still be on its way.
+      const hold = this.lockSettleRemaining();
+      if (hold > 0) {
+        const now = this.clock.now();
+        this.stuckHeldSince ??= now;
+        // A wait graph that keeps changing must not defer the decision for ever.
+        if (now - this.stuckHeldSince < this.ioDeadlineMs) {
+          await this.waitActivityOr(Math.min(hold, Math.max(1, this.pollMs)));
+          continue;
+        }
       }
       const waiting = this.waitingStatements();
       if (waiting.length > 0) {
@@ -988,6 +1007,7 @@ export class DbGatesCore implements HostScheduler {
   }
 
   private endHold(): void {
+    this.stuckHeldSince = null;
     if (this.lockSettleMs <= 0) return;
     for (const item of this.parkedItems()) {
       item.heldSince = null;

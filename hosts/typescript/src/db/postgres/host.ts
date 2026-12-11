@@ -88,7 +88,8 @@ const DEFAULT_QUIET_WINDOW_MS = 50;
  * `lockSettleMs` for PostgreSQL: see the option in `DbGatesOptions`. Ring 3: the server looks for a
  * deadlock on a wall-clock timer, `deadlock_timeout` after a statement starts to wait. A release
  * that waits much longer than that lets each earlier waiter finish its check first, so the
- * statement that closes a cycle is the victim on each run.
+ * statement that closes a cycle is the victim on each run. A lone waiter is also not timed out for
+ * that long, so that the statement that closes its cycle can still arrive.
  */
 const DEFAULT_LOCK_SETTLE_MS = 100;
 /** Three times `deadlock_timeout` leaves room for a late check; 30 ms is the least that passed. */
