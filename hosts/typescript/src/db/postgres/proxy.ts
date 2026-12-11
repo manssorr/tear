@@ -12,10 +12,12 @@ import {
   buildBackendKeyData,
   buildErrorResponse,
   buildNegotiateProtocolVersion,
+  buildQuery,
   buildStartupMessage,
   readAuthentication,
   readBackendKeyData,
   readErrorResponse,
+  readParameterStatus,
   readPasswordMessage,
   readQuery,
   readReadyForQuery,
@@ -42,6 +44,14 @@ const WATCHED_TIMEOUTS = new Set([
 
 function watchedTimeout(name: string): boolean {
   return WATCHED_TIMEOUTS.has(name.toLowerCase().replaceAll("-", "_"));
+}
+
+/** One plain `SET` for each watched timeout the server knows: a `SELECT` would take a snapshot. */
+function timeoutAssert(serverMajor: number): string {
+  return Array.from(WATCHED_TIMEOUTS)
+    .filter((name) => name !== "transaction_timeout" || serverMajor >= 17)
+    .map((name) => "SET " + name + " = 0")
+    .join("; ");
 }
 
 // PostgreSQL splits options on ASCII whitespace and uses backslash to escape the next
@@ -136,6 +146,14 @@ interface RelayPhase {
   readonly realKey: BackendKey;
   status: TransactionStatus;
   ready: boolean;
+  readonly serverMajor: number;
+  /** The proxy's own assert. Set while it is at the server. */
+  asserted?: {
+    /** The messages that are not part of its reply, for the client. */
+    readonly held: Buffer[];
+    /** Gets the server's bytes that the client did not get, as they arrived. */
+    readonly done: (rest: Buffer) => void;
+  };
   unit?: QueryUnit;
   gated?: GatedConnection;
 }
@@ -143,14 +161,14 @@ interface RelayPhase {
 type Phase =
   | { kind: "startup"; bytes: Buffer }
   | { kind: "password"; packet: Buffer }
-  | { kind: "upstream-startup"; upstream: net.Socket; realKey?: BackendKey }
+  | { kind: "upstream-startup"; upstream: net.Socket; realKey?: BackendKey; serverMajor?: number }
   | RelayPhase
   | { kind: "closed" };
 
 class RelayConnection {
   private phase: Phase = { kind: "startup", bytes: Buffer.alloc(0) };
   private readonly frontend = new MessageFramer();
-  private readonly backend = new MessageFramer();
+  private backend = new MessageFramer();
   private readonly frontendMessage = new WholeMessage();
   private readonly backendMessage = new WholeMessage();
   private readonly queued: QueuedUnit[] = [];
@@ -421,8 +439,63 @@ class RelayConnection {
     }
   }
 
+  /**
+   * Sends the proxy's own `Query` that sets each watched timeout to 0. Call it only when no unit is
+   * at the server, and send none before `done` runs. `done` must pass `rest` to `onUpstreamData`.
+   */
+  private assertTimeouts(phase: RelayPhase, done: (rest: Buffer) => void): void {
+    phase.asserted = { held: [], done };
+    phase.upstream.write(buildQuery(timeoutAssert(phase.serverMajor)));
+  }
+
+  /** The reply to the assert. The client gets none of it. */
+  private onAssertReply(phase: RelayPhase, chunk: Buffer): void {
+    try {
+      for (const span of this.backend.push(chunk)) {
+        const message = this.backendMessage.push(span);
+        if (message === undefined) continue;
+        const body = message.subarray(5);
+        if (span.type === "E") {
+          const fields = new Map(readErrorResponse(body).map(({ type, value }) => [type, value]));
+          const reason = fields.get("M") + " (" + fields.get("C") + ")";
+          this.fatal("08006", "could not set the session timeouts to 0: " + reason);
+          return;
+        }
+        if (span.type === "Z") {
+          phase.status = readReadyForQuery(body);
+          const { held, done } = phase.asserted!;
+          phase.asserted = undefined;
+          // The framer read the whole chunk. Start again at this message boundary.
+          this.backend = new MessageFramer();
+          done(Buffer.concat([...held, chunk.subarray(span.body.byteOffset + span.body.length - chunk.byteOffset)]));
+          return;
+        }
+        // A ParameterStatus or a notice can arrive at any time.
+        if (span.type !== "C") phase.asserted!.held.push(message);
+      }
+    } catch {
+      this.fatal("08006", "could not read the reply to the session timeout assert");
+    }
+  }
+
+  /** Between the upstream startup and the client's `ReadyForQuery`: the assert, then the probe. */
+  private startSession(phase: RelayPhase, writes: Buffer[]): void {
+    const admit = (rest: Buffer = Buffer.alloc(0)) => {
+      raw.clearTimeout(this.startupDeadline);
+      if (this.binding.probe === undefined) this.deliver(writes, false);
+      else this.register(writes, rest);
+    };
+    // Only the gated listener has gates. Admin and setup sessions keep the server's settings.
+    if (this.binding.gates === undefined) admit();
+    else this.assertTimeouts(phase, admit);
+  }
+
   private onUpstreamData(chunk: Buffer): void {
     if (this.phase.kind === "closed") return;
+    if (this.phase.kind === "relay" && this.phase.asserted !== undefined) {
+      this.onAssertReply(this.phase, chunk);
+      return;
+    }
     const writes: Buffer[] = [];
     let close = false;
     let partial = this.partialReply;
@@ -437,6 +510,7 @@ class RelayConnection {
             close = true;
             break;
           case "R":
+          case "S":
           case "K":
           case "Z":
           case "E": {
@@ -461,7 +535,7 @@ class RelayConnection {
       close = true;
     }
     this.partialReply = partial;
-    if (!close && starting && this.serverId !== undefined && this.binding.probe !== undefined) this.register(writes);
+    if (!close && starting && this.phase.kind === "relay") this.startSession(this.phase, writes);
     else this.deliver(writes, close);
   }
 
@@ -471,7 +545,7 @@ class RelayConnection {
   }
 
   /** Holds the first ReadyForQuery, and each queued unit, until the probe watches the backend. */
-  private register(writes: Buffer[]): void {
+  private register(writes: Buffer[], rest: Buffer): void {
     const phase = this.phase;
     const { binding } = this;
     if (phase.kind !== "relay" || binding.probe === undefined) return;
@@ -486,6 +560,8 @@ class RelayConnection {
       phase.ready = true;
       phase.upstream.resume();
       this.deliver(writes, false);
+      // Before the stream gives new data: what the server sent behind the assert's reply.
+      this.onUpstreamData(rest);
     }).catch(() => this.fatal("08006", "could not register the backend for lock waits"));
   }
 
@@ -511,6 +587,11 @@ class RelayConnection {
           };
         }
         break;
+      case "S": {
+        const [name, value] = readParameterStatus(body);
+        if (phase.kind === "upstream-startup" && name === "server_version") phase.serverMajor = parseInt(value, 10);
+        break;
+      }
       case "K":
         if (phase.kind !== "upstream-startup") throw new ProtocolError("unexpected BackendKeyData");
         phase.realKey = readBackendKeyData(body);
@@ -519,10 +600,9 @@ class RelayConnection {
       case "Z": {
         const status = readReadyForQuery(body);
         if (phase.kind === "upstream-startup" && phase.realKey !== undefined) {
-          raw.clearTimeout(this.startupDeadline);
           this.phase = {
             kind: "relay", upstream: phase.upstream, realKey: phase.realKey, status,
-            ready: this.binding.probe === undefined,
+            ready: this.binding.probe === undefined, serverMajor: phase.serverMajor ?? 0,
           };
         } else if (phase.kind === "relay") {
           phase.status = status;

@@ -694,6 +694,9 @@ async function withPeer(
       buildBackendKeyData({ processId: 4321, secret: 84 }),
       buildReadyForQuery("I"),
     ]));
+    // The proxy's session-start assert: the client is ready when the server answered it.
+    await readPeerQuery(peer);
+    peer.send(buildReadyForQuery("I"));
     for (const type of ["R", "K", "Z"]) expect((await client.next()).type).toBe(type);
 
     await run(client, peer, socket, gates);
