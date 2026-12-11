@@ -56,17 +56,18 @@ describePostgres("owned PostgreSQL server (requires TEAR_POSTGRES)", () => {
     return binary;
   }
 
-  function standInPostgres(initdb = 'mkdir -m 700 "$2"'): string {
+  function standInPostgres(beforeListen: readonly string[] = []): string {
     const postmaster = path.join(root, "postmaster.ts");
     writeFileSync(postmaster, [
       "import { writeFileSync } from 'node:fs';",
       "import path from 'node:path';",
       "const data = Bun.argv[2];",
+      ...beforeListen,
       "const socket = path.join(path.dirname(data), '.s.PGSQL.5432');",
       "Bun.listen({ unix: socket, socket: { data() {} } });",
       "writeFileSync(path.join(data, 'postmaster.pid'), [process.pid, '', '', '', '', '', '', 'ready'].join('\\n'));",
     ].join("\n"));
-    fakeBinary("initdb", initdb);
+    fakeBinary("initdb", 'mkdir -m 700 "$2"');
     return fakeBinary("postgres", [
       'if [ "$1" = "--version" ]; then echo "postgres (PostgreSQL) 16.16"; exit; fi',
       "exec " + shellArg(process.execPath) + " " + shellArg(postmaster) + ' "$2"',
@@ -118,20 +119,26 @@ describePostgres("owned PostgreSQL server (requires TEAR_POSTGRES)", () => {
       readonly env?: Record<string, string>;
       readonly beforeStart?: string;
       readonly detached?: boolean;
+      readonly setupMayBeInterrupted?: boolean;
     } = {},
   ): Promise<void> {
     const file = path.join(root, "target.json");
     const args = JSON.stringify({ root, binary: options.binary ?? POSTGRES });
+    const allowInterruption = options.setupMayBeInterrupted
+      ? ".catch((error) => { if (!/interrupted by a host signal/.test(error.message)) throw error; })"
+      : "";
     const host = Bun.spawn({
       cmd: [process.execPath, "-e", [
         "import { existsSync, renameSync, writeFileSync } from 'node:fs';",
         "import { PostgresServer } from " + JSON.stringify(new URL("../src/db/postgres/server.ts", import.meta.url).href) + ";",
         options.beforeStart ?? "",
         "const server = new PostgresServer(" + args + ");",
-        "const target = await server.start();",
+        "const target = await server.start()" + allowInterruption + ";",
+        "if (target !== undefined) {",
         "writeFileSync(" + JSON.stringify(file + ".tmp") + ", JSON.stringify(target));",
         "renameSync(" + JSON.stringify(file + ".tmp") + ", " + JSON.stringify(file) + ");",
         afterStart,
+        "}",
       ].join("\n")],
       env: options.env,
       detached: options.detached,
@@ -331,22 +338,24 @@ describePostgres("owned PostgreSQL server (requires TEAR_POSTGRES)", () => {
     }, { detached: true });
   }, 15_000);
 
-  // Catches: the host registers signal cleanup only after initdb finishes
-  test("finishes cleanup when SIGTERM arrives during initdb", async () => {
+  // Catches: the signal drain waits for initdb without asking it to stop
+  test("interrupts initdb when SIGTERM drains the host", async () => {
     const marker = path.join(root, "initdb-start");
+    const gotSIGINT = path.join(root, "initdb-sigint");
     const release = path.join(root, "initdb-release");
-    const binary = fakeBinary("postgres", "exec " + shellArg(POSTGRES!) + ' "$@"');
+    const binary = standInPostgres();
     fakeBinary("initdb", [
+      "trap " + shellArg("echo SIGINT > " + shellArg(gotSIGINT) + "; exit 130") + " INT",
       'printf "%s\n%s\n" "$$" "$2" > ' + shellArg(marker + ".tmp"),
       "/bin/mv " + shellArg(marker + ".tmp") + " " + shellArg(marker),
       "while [ ! -f " + shellArg(release) + " ]; do /bin/sleep 0.02; done",
-      "exec " + shellArg(path.join(path.dirname(POSTGRES!), "initdb")) + ' "$@"',
+      'mkdir -m 700 "$2"',
     ].join("\n"));
 
     let initPid: number | undefined;
     let datadir: string | undefined;
     try {
-      await withHost("setInterval(() => {}, 1_000);", async (host) => {
+      await withHost("", async (host, file) => {
         try {
           await waitUntil(() => existsSync(marker), "Fixture initdb did not start");
           const [pid, directory] = readFileSync(marker, "utf8").trimEnd().split("\n");
@@ -354,6 +363,7 @@ describePostgres("owned PostgreSQL server (requires TEAR_POSTGRES)", () => {
           datadir = directory;
           expect(alive(initPid)).toBe(true);
           host.kill("SIGTERM");
+          await waitUntil(() => existsSync(gotSIGINT), "Fixture initdb did not receive SIGINT");
         } finally {
           writeFileSync(release, "");
         }
@@ -361,7 +371,8 @@ describePostgres("owned PostgreSQL server (requires TEAR_POSTGRES)", () => {
         expect(host.signalCode).toBe("SIGTERM");
         expect(alive(initPid!)).toBe(false);
         expect(existsSync(path.dirname(datadir!))).toBe(false);
-      }, { binary });
+        expect(existsSync(file)).toBe(false);
+      }, { binary, beforeStart: "setInterval(() => {}, 1_000);", setupMayBeInterrupted: true });
     } finally {
       if (initPid !== undefined) await waitUntil(() => !alive(initPid!), "Fixture initdb is still alive");
       if (datadir !== undefined) rmSync(path.dirname(datadir), { recursive: true, force: true });
@@ -371,20 +382,20 @@ describePostgres("owned PostgreSQL server (requires TEAR_POSTGRES)", () => {
   // Catches: the first signal snapshot misses a server that registers during cleanup
   test.each(["checking its version", "not started"])("drains a late server during SIGTERM when it is %s", async (state) => {
     const versionPending = state === "checking its version";
-    const initializing = path.join(root, "initdb-start");
-    const finishInit = path.join(root, "initdb-release");
+    const startingPostmaster = path.join(root, "postmaster-start");
+    const finishPostmaster = path.join(root, "postmaster-release");
     const checkingVersion = path.join(root, "version-start");
     const finishVersion = path.join(root, "version-release");
     const gotSignal = path.join(root, "got-signal");
     const lateFile = path.join(root, "late-target.json");
+    const lateError = path.join(root, "late-interruption");
     const waitForFile = (file: string) => "while [ ! -f " + shellArg(file) + " ]; do /bin/sleep 0.02; done";
     const binary = standInPostgres([
-      'case "$2" in',
-      "  */late/*) ;;",
-      "  *) : > " + shellArg(initializing) + "; " + waitForFile(finishInit) + " ;;",
-      "esac",
-      'mkdir -m 700 "$2"',
-    ].join("\n"));
+      "if (!data.includes('/late/')) {",
+      "  writeFileSync(" + JSON.stringify(startingPostmaster) + ", '');",
+      "  while (!(await Bun.file(" + JSON.stringify(finishPostmaster) + ").exists())) await Bun.sleep(10);",
+      "}",
+    ]);
     const lateBinary = fakeBinary("late-postgres", [
       'if [ "$1" = "--version" ]; then',
       "  : > " + shellArg(checkingVersion),
@@ -399,7 +410,7 @@ describePostgres("owned PostgreSQL server (requires TEAR_POSTGRES)", () => {
       "  void late.start().then((target) => {",
       "    writeFileSync(" + JSON.stringify(lateFile + ".tmp") + ", JSON.stringify(target));",
       "    renameSync(" + JSON.stringify(lateFile + ".tmp") + ", " + JSON.stringify(lateFile) + ");",
-      "  });",
+      "  }, (error) => writeFileSync(" + JSON.stringify(lateError) + ", error.message));",
       "}",
       "process.prependOnceListener('SIGTERM', () => {",
       "  writeFileSync(" + JSON.stringify(gotSignal) + ", '');",
@@ -411,19 +422,27 @@ describePostgres("owned PostgreSQL server (requires TEAR_POSTGRES)", () => {
     try {
       await withHost("", async (host, file) => {
         try {
-          await waitUntil(() => existsSync(initializing), "First server did not reach initdb");
+          await waitUntil(() => existsSync(startingPostmaster), "First server did not reach postmaster startup");
           if (versionPending) await waitUntil(() => existsSync(checkingVersion), "Late server did not reach the version check");
           host.kill("SIGTERM");
           await waitUntil(() => existsSync(gotSignal), "Host did not receive SIGTERM");
-          writeFileSync(finishVersion, "");
-          await waitUntil(() => existsSync(lateFile), "Late server did not start during cleanup");
+          if (versionPending) {
+            await waitUntil(() => existsSync(lateError), "Late version check was not interrupted");
+          } else {
+            writeFileSync(finishVersion, "");
+            await waitUntil(() => existsSync(lateFile), "Late server did not start during cleanup");
+          }
         } finally {
           writeFileSync(finishVersion, "");
-          writeFileSync(finishInit, "");
+          writeFileSync(finishPostmaster, "");
         }
         await host.exited;
         expect(host.signalCode).toBe("SIGTERM");
-        for (const targetFile of [lateFile, file]) {
+        if (versionPending) {
+          expect(readFileSync(lateError, "utf8")).toContain("interrupted by a host signal");
+          expect(existsSync(path.join(root, "late"))).toBe(false);
+        }
+        for (const targetFile of versionPending ? [file] : [lateFile, file]) {
           const target = readTarget(targetFile)!;
           expect(alive(target.pid)).toBe(false);
           expect(existsSync(target.directory)).toBe(false);

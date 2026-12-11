@@ -136,7 +136,10 @@ export class PostgresServer {
       setup = active;
     };
     const unregisterHostRun = watchHost(
-      () => this.stop(),
+      () => {
+        setup?.interrupt("interrupted by a host signal");
+        return this.stop();
+      },
       () => stopOnExit(child, directory, setup?.pgid),
     );
     try {
