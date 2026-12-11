@@ -1,0 +1,479 @@
+import {
+  accessSync,
+  appendFileSync,
+  chmodSync,
+  closeSync,
+  constants,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+export interface PostgresServerOptions {
+  /** Path to postgres. Defaults to TEAR_POSTGRES. */
+  readonly binary?: string;
+  /** Parent of the per-user private root. Defaults to tmpfs when present. */
+  readonly root?: string;
+}
+
+export interface PostgresServerTarget {
+  readonly pid: number;
+  readonly directory: string;
+  readonly socketDir: string;
+  readonly socketPath: string;
+  readonly port: number;
+  readonly user: string;
+}
+
+const ADMIN_USER = "tear_admin";
+// This names the socket within each private directory. The server opens no TCP listener.
+const SOCKET_PORT = 5432;
+const SOCKET_PATH_LIMIT = 100;
+// Ring 3: these deadlines bound host-owned process startup and teardown outside the trial schedule.
+const START_TIMEOUT_MS = 30_000;
+const SETUP_STOP_GRACE_MS = 2_000;
+const STOP_TIMEOUT_MS = 5_000;
+
+type Child = Bun.Subprocess<"ignore", number, number>;
+
+interface SetupCommand {
+  readonly pgid: number;
+  readonly interrupt: (reason: string) => void;
+}
+
+interface RunningServer {
+  readonly target: PostgresServerTarget;
+  readonly child: Child;
+  readonly unregisterHostRun: () => void;
+}
+
+type Lifecycle =
+  | { readonly phase: "idle" }
+  | { readonly phase: "starting"; readonly done: Promise<RunningServer> }
+  | { readonly phase: "running"; readonly server: RunningServer }
+  | { readonly phase: "stopping"; readonly done: Promise<void> }
+  | { readonly phase: "stopped" };
+
+/** Starts one private PostgreSQL server, on demand, and owns it until stop. */
+export class PostgresServer {
+  private readonly options: PostgresServerOptions;
+  private lifecycle: Lifecycle = { phase: "idle" };
+
+  constructor(options: PostgresServerOptions = {}) {
+    this.options = options;
+  }
+
+  async start(): Promise<PostgresServerTarget> {
+    const state = this.lifecycle;
+    switch (state.phase) {
+      case "running":
+        if (!isRunning(state.server.child)) {
+          const log = path.join(state.server.target.directory, "postgres.log");
+          throw new Error("PostgreSQL server: postgres exited; see " + log);
+        }
+        return state.server.target;
+      case "starting":
+        return (await state.done).target;
+      case "stopping":
+      case "stopped":
+        throw new Error("PostgreSQL server is " + state.phase + "; create a new server to start again");
+      case "idle": {
+        const done = this.launch().then(
+          (server) => {
+            if (this.lifecycle.phase === "starting") this.lifecycle = { phase: "running", server };
+            return server;
+          },
+          (error: unknown) => {
+            if (this.lifecycle.phase === "starting") this.lifecycle = { phase: "stopped" };
+            throw error;
+          },
+        );
+        this.lifecycle = { phase: "starting", done };
+        return (await done).target;
+      }
+    }
+  }
+
+  async stop(): Promise<void> {
+    const state = this.lifecycle;
+    switch (state.phase) {
+      case "idle":
+        this.lifecycle = { phase: "stopped" };
+        return;
+      case "stopped":
+        return;
+      case "stopping":
+        return state.done;
+      case "starting":
+        // Launch already cleans up on failure. Let the caller of start receive that error.
+        return this.finishStop(state.done.then(shutdown, () => {}));
+      case "running":
+        return this.finishStop(shutdown(state.server));
+    }
+  }
+
+  private finishStop(stopping: Promise<void>): Promise<void> {
+    const done = stopping.finally(() => {
+      this.lifecycle = { phase: "stopped" };
+    });
+    this.lifecycle = { phase: "stopping", done };
+    return done;
+  }
+
+  private async launch(): Promise<RunningServer> {
+    let directory: string | undefined;
+    let child: Child | undefined;
+    let setup: SetupCommand | undefined;
+    const trackSetup = (active: SetupCommand | undefined) => {
+      setup = active;
+    };
+    const unregisterHostRun = watchHost(
+      () => {
+        setup?.interrupt("interrupted by a host signal");
+        return this.stop();
+      },
+      () => stopOnExit(child, directory, setup?.pgid),
+    );
+    try {
+      const configured = this.options.binary ?? process.env["TEAR_POSTGRES"];
+      if (!configured) throw new Error("PostgreSQL server: set TEAR_POSTGRES or binary to a postgres executable");
+      const binary = path.resolve(configured);
+      if (!isExecutable(binary)) {
+        throw new Error(
+          "PostgreSQL server: TEAR_POSTGRES or binary points at " + binary + ", which is not an executable file",
+        );
+      }
+      const initdb = path.join(path.dirname(binary), "initdb");
+      const env = childEnv();
+      const banner = (await runCommand([binary, "--version"], env, trackSetup)).trim();
+      const version = /^postgres \(PostgreSQL\) (\d+)/.exec(banner);
+      if (version === null || Number(version[1]) < 16) {
+        throw new Error("PostgreSQL server: tear requires PostgreSQL 16 or newer; " + binary + " reported " + banner);
+      }
+      if (!isExecutable(initdb)) {
+        throw new Error("PostgreSQL server: tear requires an executable initdb beside postgres at " + initdb);
+      }
+
+      const uid = typeof process.getuid === "function" ? process.getuid() : "user";
+      const defaultRoot = existsSync("/dev/shm") ? "/dev/shm" : os.tmpdir();
+      const root = path.resolve(this.options.root ?? defaultRoot, "tear-pg-" + uid);
+      ensurePrivateRoot(root);
+      directory = mkdtempSync(path.join(root, "run-"));
+      const datadir = path.join(directory, "data");
+      const socketPath = path.join(directory, ".s.PGSQL." + SOCKET_PORT);
+      const log = path.join(directory, "postgres.log");
+      const pidFile = path.join(datadir, "postmaster.pid");
+      if (Buffer.byteLength(socketPath) > SOCKET_PATH_LIMIT) {
+        throw new Error(
+          "PostgreSQL server: socket path exceeds " + SOCKET_PATH_LIMIT + " bytes; set root to a shorter directory: " + socketPath,
+        );
+      }
+      await runCommand(
+        [
+          initdb,
+          "-D",
+          datadir,
+          "--no-sync",
+          "--no-instructions",
+          "--auth=trust",
+          "--locale=C",
+          "--encoding=UTF8",
+          "--username=" + ADMIN_USER,
+        ],
+        env,
+        trackSetup,
+      );
+      writeFileSync(path.join(datadir, "pg_hba.conf"), "local all all trust\n");
+      appendFileSync(path.join(datadir, "postgresql.conf"), `
+listen_addresses = ''
+port = ${SOCKET_PORT}
+unix_socket_permissions = 0700
+fsync = off
+synchronous_commit = off
+full_page_writes = off
+autovacuum = off
+jit = off
+max_parallel_workers = 0
+max_parallel_workers_per_gather = 0
+lock_timeout = 0
+statement_timeout = 0
+idle_in_transaction_session_timeout = 0
+idle_session_timeout = 0
+timezone = 'UTC'
+max_connections = 20
+max_wal_senders = 0
+# Ring 3: the lock settle window must let this check run before another unit can close a cycle.
+deadlock_timeout = '20ms'
+`);
+
+      const fd = openSync(log, "w", 0o600);
+      try {
+        // PostgreSQL parses this setting as a list. Quote the whole private directory as one entry.
+        const socketDir = '"' + directory.replaceAll('"', '""') + '"';
+        child = Bun.spawn({
+          cmd: [binary, "-D", datadir, "-c", "unix_socket_directories=" + socketDir],
+          env,
+          stdin: "ignore",
+          stdout: fd,
+          stderr: fd,
+        });
+      } finally {
+        closeSync(fd);
+      }
+      await waitReady(child, socketPath, pidFile, log);
+      child.unref(); // The host can finish its script while its server is idle.
+      return {
+        child,
+        unregisterHostRun,
+        target: { pid: child.pid, directory, socketDir: directory, socketPath, port: SOCKET_PORT, user: ADMIN_USER },
+      };
+    } catch (error) {
+      try {
+        if (child !== undefined) await stopChild(child);
+        if (directory !== undefined) rmSync(directory, { recursive: true, force: true });
+      } finally {
+        unregisterHostRun();
+      }
+      throw error;
+    }
+  }
+}
+
+async function runCommand(
+  cmd: string[],
+  env: Record<string, string>,
+  trackSetup: (active: SetupCommand | undefined) => void,
+): Promise<string> {
+  const child = Bun.spawn({
+    cmd,
+    env,
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+    detached: true,
+  });
+  const name = path.basename(cmd[0]!);
+  const output = Promise.all([
+    child.exited,
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+  ]);
+  let stopping: Promise<never> | undefined;
+  let notifyInterrupted!: (done: Promise<never>) => void;
+  const interrupted = new Promise<never>((resolve) => {
+    notifyInterrupted = resolve;
+  });
+  const interrupt = (reason: string): void => {
+    if (stopping !== undefined) return;
+    stopping = stopSetupGroup(child.pid).then((signal) => {
+      throw new Error("PostgreSQL server: " + name + " " + reason + " (" + signal + ")");
+    });
+    notifyInterrupted(stopping);
+  };
+  trackSetup({ pgid: child.pid, interrupt });
+  const timer = setTimeout(() => interrupt("timed out after " + START_TIMEOUT_MS + " ms"), START_TIMEOUT_MS);
+  try {
+    const [code, stdout, stderr] = await Promise.race([output, interrupted]);
+    if (stopping !== undefined) await stopping;
+    if (code !== 0) {
+      const status = child.signalCode ?? code;
+      throw new Error("PostgreSQL server: " + name + " exited with " + status + "\n" + (stdout + stderr).trim());
+    }
+    return stdout;
+  } finally {
+    clearTimeout(timer);
+    try {
+      await child.exited;
+    } finally {
+      trackSetup(undefined);
+    }
+  }
+}
+
+async function stopSetupGroup(pgid: number): Promise<"SIGINT" | "SIGKILL"> {
+  // Real initdb must have time to release its shared memory and clean up its files.
+  signalSetupGroup(pgid, "SIGINT");
+  const deadline = performance.now() + SETUP_STOP_GRACE_MS;
+  while (signalSetupGroup(pgid, 0)) {
+    if (performance.now() >= deadline) {
+      signalSetupGroup(pgid, "SIGKILL");
+      return "SIGKILL";
+    }
+    await Bun.sleep(20);
+  }
+  return "SIGINT";
+}
+
+function signalSetupGroup(pgid: number, signal: NodeJS.Signals | 0): boolean {
+  try {
+    return process.kill(-pgid, signal);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+    return false;
+  }
+}
+
+function isExecutable(file: string): boolean {
+  try {
+    if (!statSync(file).isFile()) return false;
+    accessSync(file, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function childEnv(): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value === undefined) continue;
+    if (/^(LD_|DYLD_|TEAR_|PG)/.test(key) && key !== "LD_LIBRARY_PATH") continue;
+    env[key] = value;
+  }
+  env["LC_ALL"] = "C";
+  return env;
+}
+
+function ensurePrivateRoot(root: string): void {
+  let stats;
+  try {
+    stats = lstatSync(root);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    mkdirSync(root, { recursive: true, mode: 0o700 });
+    stats = lstatSync(root);
+  }
+  if (stats.isSymbolicLink()) throw new Error("PostgreSQL server: private root is a symbolic link: " + root);
+  if (!stats.isDirectory()) throw new Error("PostgreSQL server: private root is not a directory: " + root);
+  if (typeof process.getuid === "function" && stats.uid !== process.getuid()) {
+    throw new Error("PostgreSQL server: private root is owned by another user: " + root);
+  }
+  if ((stats.mode & 0o7777) !== 0o700) chmodSync(root, 0o700);
+}
+
+function isRunning(child: Child): boolean {
+  return child.exitCode === null && child.signalCode === null;
+}
+
+async function waitReady(child: Child, socketPath: string, pidFile: string, log: string): Promise<void> {
+  const deadline = performance.now() + START_TIMEOUT_MS;
+  while (isRunning(child)) {
+    if (statSync(socketPath, { throwIfNoEntry: false })?.isSocket()) {
+      try {
+        const lines = readFileSync(pidFile, "utf8").split("\n");
+        // PostgreSQL pads the status on line 8. Line 1 identifies the postmaster.
+        if (lines[0] === String(child.pid) && lines[7]?.trim() === "ready") return;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+    }
+    if (performance.now() >= deadline) break;
+    await Bun.sleep(20);
+  }
+  const reason = isRunning(child) ? "did not become ready" : "exited during startup";
+  throw new Error("PostgreSQL server: postgres " + reason + "\n" + readFileSync(log, "utf8").slice(-4000));
+}
+
+async function shutdown(server: RunningServer): Promise<void> {
+  try {
+    await stopChild(server.child);
+    rmSync(server.target.directory, { recursive: true, force: true });
+  } finally {
+    server.unregisterHostRun();
+  }
+}
+
+const HOST_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+
+const hostRuns = new Set<{ readonly stop: () => Promise<void>; readonly exit: () => void }>();
+let handlingHostSignal = false;
+
+function watchHost(stop: () => Promise<void>, exit: () => void): () => void {
+  if (hostRuns.size === 0 && !handlingHostSignal) {
+    process.on("exit", onHostExit);
+    for (const signal of HOST_SIGNALS) process.on(signal, onHostSignal);
+  }
+  const run = { stop, exit };
+  hostRuns.add(run);
+  return () => {
+    hostRuns.delete(run);
+    if (hostRuns.size === 0 && !handlingHostSignal) removeHostHandlers();
+  };
+}
+
+function onHostExit(): void {
+  for (const run of hostRuns) run.exit();
+}
+
+async function onHostSignal(signal: NodeJS.Signals): Promise<void> {
+  if (handlingHostSignal) return;
+  handlingHostSignal = true;
+  // New servers can register while another server is still starting or stopping.
+  while (hostRuns.size > 0) {
+    await Promise.allSettled(Array.from(hostRuns, (run) => run.stop()));
+  }
+  removeHostHandlers();
+  handlingHostSignal = false;
+  // If the host handles this signal, it has already received it.
+  if (process.listenerCount(signal) === 0) process.kill(process.pid, signal);
+}
+
+function removeHostHandlers(): void {
+  process.off("exit", onHostExit);
+  for (const signal of HOST_SIGNALS) process.off(signal, onHostSignal);
+}
+
+// The exit event cannot wait on a promise. Immediate shutdown lets PostgreSQL release its IPC.
+function stopOnExit(child: Child | undefined, directory: string | undefined, setupPgid: number | undefined): void {
+  try {
+    if (setupPgid !== undefined) {
+      signalSetupGroup(setupPgid, "SIGINT");
+      // Initdb can still be using the directory. Leave it for the stale-run sweep.
+      return;
+    }
+    if (directory === undefined) return;
+    const pidFile = path.join(directory, "data", "postmaster.pid");
+    if (child !== undefined && isRunning(child)) {
+      child.kill("SIGQUIT");
+      const deadline = performance.now() + STOP_TIMEOUT_MS;
+      while (existsSync(pidFile) && performance.now() < deadline) Bun.sleepSync(10);
+      if (existsSync(pidFile)) return;
+    }
+    rmSync(directory, { recursive: true, force: true, maxRetries: 3 });
+  } catch {
+    // The host is exiting. Leave a directory that may still be in use.
+  }
+}
+
+async function stopChild(child: Child): Promise<void> {
+  child.ref();
+  for (const signal of ["SIGINT", "SIGQUIT"] as const) {
+    if (!isRunning(child)) break;
+    child.kill(signal);
+    if (await waitForExit(child)) return;
+  }
+  if (isRunning(child)) child.kill("SIGKILL");
+  await child.exited;
+}
+
+async function waitForExit(child: Child): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      child.exited.then(() => true),
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), STOP_TIMEOUT_MS);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
