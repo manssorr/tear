@@ -130,6 +130,7 @@ describePostgres("PostgreSQL client against an owned server (requires TEAR_POSTG
 
   // Catches: the session takes its client_encoding from a database or role default
   test("asks for UTF8 whatever the database default is", async () => {
+    await client.query("DROP DATABASE IF EXISTS latin_default WITH (FORCE)");
     await client.query("CREATE DATABASE latin_default");
     await client.query("ALTER DATABASE latin_default SET client_encoding = 'LATIN1'");
     const opened = await connectPostgres({ socketPath: target.socketPath, user: target.user, database: "latin_default" });
