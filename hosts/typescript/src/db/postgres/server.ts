@@ -32,6 +32,8 @@ export interface PostgresServerOptions {
   readonly root?: string;
   /** How long reset waits for template sessions to exit. Defaults to 5,000 ms. */
   readonly templateWaitMs?: number;
+  /** Extra `-c name=value` settings. See `checkPostgresArgs` for the ones that are refused. */
+  readonly postgresArgs?: readonly string[];
 }
 
 export interface PostgresServerTarget {
@@ -49,6 +51,28 @@ const TEMPLATE_BUSY = "Close all connections to tear_template in setup() before 
 // This names the socket within each private directory. The server opens no TCP listener.
 const SOCKET_PORT = 5432;
 const SOCKET_PATH_LIMIT = 100;
+// One app connection per actor, plus the monitor, admin and observation sessions. Three slots stay
+// reserved for superusers, so the app role gets at most 61.
+const MAX_CONNECTIONS = 64;
+const REFUSED_SETTINGS = new Set([
+  // Wall-clock timers: the schedule decides each lock timeout.
+  "lock_timeout",
+  "statement_timeout",
+  "idle_in_transaction_session_timeout",
+  "idle_session_timeout",
+  "transaction_timeout",
+  "deadlock_timeout",
+  // tear owns how the server is reached.
+  "listen_addresses",
+  "port",
+  "unix_socket_directories",
+  "unix_socket_group",
+  "unix_socket_permissions",
+  // Each of these can replace the settings and access rules that tear wrote.
+  "config_file",
+  "data_directory",
+  "hba_file",
+]);
 // Ring 3: these deadlines bound host-owned process startup and teardown outside the trial schedule.
 const START_TIMEOUT_MS = 30_000;
 const SETUP_STOP_GRACE_MS = 2_000;
@@ -83,6 +107,7 @@ export class PostgresServer {
   private lastReset: Promise<void> = Promise.resolve();
 
   constructor(options: PostgresServerOptions = {}) {
+    checkPostgresArgs(options.postgresArgs ?? []);
     this.options = options;
   }
 
@@ -131,7 +156,11 @@ export class PostgresServer {
     });
   }
 
-  /** Makes a trial database from the template, in call order. */
+  /**
+   * Makes a trial database from the template, in call order. The copy has the template's data and
+   * settings. It does not have the template's database `GRANT`s or its `CONNECTION LIMIT`: those
+   * start from the server's defaults.
+   */
   async resetDatabase(name: string, user: string): Promise<void> {
     if (name === POSTGRES_TEMPLATE_DATABASE) throw new Error("The template database cannot be reset.");
     const database = quoteIdentifier(name);
@@ -147,7 +176,7 @@ export class PostgresServer {
       for (;;) {
         try {
           await admin.query(create);
-          return;
+          break;
         } catch (error) {
           // A connection can reach the template after the first check and before CREATE locks it.
           if (!(error instanceof PostgresServerError) || error.code !== "55006") throw error;
@@ -161,6 +190,7 @@ export class PostgresServer {
           }
         }
       }
+      await copyTemplateSettings(admin, name);
     }));
     this.lastReset = reset.catch(() => {});
     await reset;
@@ -282,7 +312,7 @@ statement_timeout = 0
 idle_in_transaction_session_timeout = 0
 idle_session_timeout = 0
 timezone = 'UTC'
-max_connections = 20
+max_connections = ${MAX_CONNECTIONS}
 max_wal_senders = 0
 # Ring 3: the lock settle window must let this check run before another unit can close a cycle.
 deadlock_timeout = '20ms'
@@ -293,7 +323,7 @@ deadlock_timeout = '20ms'
         // PostgreSQL parses this setting as a list. Quote the whole private directory as one entry.
         const socketDir = '"' + directory.replaceAll('"', '""') + '"';
         child = Bun.spawn({
-          cmd: [binary, "-D", datadir, "-c", "unix_socket_directories=" + socketDir],
+          cmd: [binary, "-D", datadir, "-c", "unix_socket_directories=" + socketDir, ...(this.options.postgresArgs ?? [])],
           env,
           stdin: "ignore",
           stdout: fd,
@@ -319,6 +349,38 @@ deadlock_timeout = '20ms'
       throw error;
     }
   }
+}
+
+/** Refuses all but `-c name=value` settings that leave tear's timers, socket and access rules alone. */
+export function checkPostgresArgs(args: readonly string[]): void {
+  for (let i = 0; i < args.length; i++) {
+    const flag = args[i]!;
+    if (!flag.startsWith("-c")) {
+      throw new Error("PostgreSQL server: postgresArgs takes only -c name=value settings, not " + flag);
+    }
+    const setting = flag === "-c" ? (args[++i] ?? "") : flag.slice(2);
+    const equals = setting.indexOf("=");
+    if (equals === -1) throw new Error("PostgreSQL server: postgresArgs needs name=value after -c, got " + setting);
+    // PostgreSQL reads a dash in a setting name as an underscore, and ignores the letter case.
+    const name = setting.slice(0, equals).trim().toLowerCase().replaceAll("-", "_");
+    if (REFUSED_SETTINGS.has(name)) {
+      throw new Error("PostgreSQL server: postgresArgs cannot set " + name + ": tear controls it");
+    }
+  }
+}
+
+// CREATE DATABASE ... TEMPLATE does not copy the rows of ALTER DATABASE ... SET and
+// ALTER ROLE ... IN DATABASE ... SET. Copy them as they are, so that no value is quoted again. The
+// next DROP DATABASE removes them.
+async function copyTemplateSettings(admin: PostgresClient, database: string): Promise<void> {
+  await admin.query(
+    `INSERT INTO pg_catalog.pg_db_role_setting (setdatabase, setrole, setconfig)
+     SELECT trial.oid, setting.setrole, setting.setconfig
+     FROM pg_catalog.pg_db_role_setting AS setting
+     JOIN pg_catalog.pg_database AS template ON template.oid = setting.setdatabase
+     CROSS JOIN pg_catalog.pg_database AS trial
+     WHERE template.datname = ${quoteLiteral(POSTGRES_TEMPLATE_DATABASE)} AND trial.datname = ${quoteLiteral(database)}`,
+  );
 }
 
 async function waitForTemplateSessions(admin: PostgresClient, deadline: number): Promise<PostgresResult["rows"]> {
@@ -405,11 +467,17 @@ async function stopSetupGroup(pgid: number): Promise<"SIGINT" | "SIGKILL"> {
   return "SIGINT";
 }
 
-function signalSetupGroup(pgid: number, signal: NodeJS.Signals | 0): boolean {
+export function signalSetupGroup(
+  pgid: number,
+  signal: NodeJS.Signals | 0,
+  kill: (pid: number, signal: NodeJS.Signals | 0) => boolean = (pid, sent) => process.kill(pid, sent),
+): boolean {
   try {
-    return process.kill(-pgid, signal);
+    return kill(-pgid, signal);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+    // macOS answers EPERM, not ESRCH, for a group that holds only zombies.
+    const { code } = error as NodeJS.ErrnoException;
+    if (code !== "ESRCH" && code !== "EPERM") throw error;
     return false;
   }
 }

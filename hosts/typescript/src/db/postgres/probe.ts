@@ -11,9 +11,12 @@
  * call resolves only when the function returned: a unit sent earlier can be cancelled instead.
  *
  * A cancel hits whatever its backend runs when it arrives, so it is bound to one registration of
- * that backend and is sent at most once. A snapshot only reads, so it can run again on a new
+ * that backend and is sent at most once. A reply that does not come within the deadline counts as
+ * lost, so that `untrack` cannot wait for ever. A snapshot only reads, so it can run again on a new
  * monitor when the old one died.
  */
+import { raw } from "../../system/raw.ts";
+import { defaultIoDeadlineMs } from "../gates.ts";
 import { connectPostgres, PostgresServerError, type PostgresClient } from "./client.ts";
 import type { LockProbe, LockSnapshot } from "../types.ts";
 
@@ -54,6 +57,10 @@ export interface ScopedLockProbeOptions {
   readonly socketPath: string;
   /** A superuser: it sees every backend's waits and can cancel it. */
   readonly user: string;
+  /** Real ms a sent cancel may wait for its reply. Defaults to the gates' hold deadline. */
+  readonly cancelDeadlineMs?: number;
+  /** The reply of a sent cancel was lost: end the session of this backend, so it gets no more units. */
+  readonly onOutcomeUnknown?: (serverId: string) => void;
 }
 
 const CLOSED = "scopedLockProbe: the probe is closed";
@@ -139,12 +146,21 @@ class ScopedProbe implements ScopedLockProbe {
       if (this.tracked.get(serverId) !== registration) return "not sent";
       const reply = monitor.query("SELECT pg_cancel_backend(" + serverId + ")");
       this.cancel = { serverId, answered: reply.then(ignore, ignore) };
+      // Ring 3: this bounds the host's own wait for a server that stopped answering. The raw timer
+      // runs in real time under tear's virtual clock too. Closing the monitor rejects the reply.
+      const deadline = raw.setTimeout(
+        () => void this.drop(monitor),
+        this.options.cancelDeadlineMs ?? defaultIoDeadlineMs(process.env),
+      );
       try {
         await reply;
       } catch (error) {
         if (error instanceof PostgresServerError) throw error;
         await this.drop(monitor);
+        this.options.onOutcomeUnknown?.(serverId);
         throw new CancelOutcomeUnknownError(serverId, error);
+      } finally {
+        raw.clearTimeout(deadline);
       }
       return "sent";
     });
@@ -172,7 +188,8 @@ class ScopedProbe implements ScopedLockProbe {
   }
 
   private async open(): Promise<PostgresClient> {
-    return (this.monitor ??= await connectPostgres({ ...this.options, database: "postgres" }));
+    const { socketPath, user } = this.options;
+    return (this.monitor ??= await connectPostgres({ socketPath, user, database: "postgres" }));
   }
 
   /** Forgets a monitor that died, so that the next use opens a new one. */

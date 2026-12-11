@@ -508,4 +508,37 @@ describePostgres("PostgreSQL lock probe against an owned server (requires TEAR_P
       relay.close();
     }
   });
+
+  // Catches: a server that never answers a sent cancel holds interrupt and untrack for ever
+  test("gives up on an unanswered cancel at its deadline, reports the backend and lets untrack return", async () => {
+    const relay = await cancelRelay("keep");
+    const unknown: string[] = [];
+    const relayed = scopedLockProbe({
+      socketPath: relay.socketPath,
+      user: target.user,
+      cancelDeadlineMs: 200,
+      onOutcomeUnknown: (serverId) => unknown.push(serverId),
+    });
+    try {
+      const holder = await session();
+      const waiter = await session();
+      await relayed.track(waiter.pid);
+      await holder.client.query("BEGIN; " + LOCK_ROW);
+      const blocked = failureOf(waiter.client.query(LOCK_ROW));
+      await untilBlocked(waiter.pid);
+
+      const cancel = failureOf(relayed.interrupt(waiter.pid));
+      await relay.held;
+      const gone = relayed.untrack(waiter.pid).then(() => "returned");
+      expect(await Promise.race([cancel, Bun.sleep(2_000)])).toBeInstanceOf(CancelOutcomeUnknownError);
+      expect(await Promise.race([gone, Bun.sleep(100)])).toBe("returned");
+      expect(unknown).toEqual([waiter.pid]);
+
+      await holder.client.query("COMMIT");
+      expect(await blocked).toBeNull();
+    } finally {
+      relayed.close();
+      relay.close();
+    }
+  }, 10_000);
 });
