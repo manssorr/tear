@@ -4,17 +4,23 @@ import { mkdtempSync, rmSync } from "node:fs";
 import net from "node:net";
 import { join } from "node:path";
 import { Client } from "pg";
-import { postgresServer, type PostgresHost } from "../../src/db/index.ts";
+import { postgresServer, type PostgresHost, type PostgresTrial } from "../../src/db/index.ts";
 import { DbGates } from "../../src/db/gates.ts";
 import {
   buildAuthenticationOk,
   buildBackendKeyData,
+  buildBind,
+  buildClose,
+  buildDescribe,
   buildErrorResponse,
+  buildExecute,
   buildParameterStatus,
+  buildParse,
   buildPasswordMessage,
   buildQuery,
   buildReadyForQuery,
   buildStartupMessage,
+  buildSync,
   readErrorResponse,
   readParameterStatus,
   readQuery,
@@ -282,9 +288,373 @@ describePostgres("PostgreSQL quiet window (requires TEAR_POSTGRES)", () => {
   }, 60_000);
 });
 
+/** A logged-in raw connection to a trial URL, for batches that `pg` does not produce. */
+async function openWire(url: string): Promise<Wire> {
+  const { port, username, password, pathname } = new URL(url);
+  const wire = await Wire.connect(Number(port));
+  wire.send(buildStartupMessage([["user", username], ["database", pathname.slice(1)]]));
+  expect((await wire.next()).type).toBe("R");
+  wire.send(buildPasswordMessage(password));
+  while ((await wire.next()).type !== "Z");
+  return wire;
+}
+
+/** Sends one unit and reads its reply up to ReadyForQuery. */
+async function unit(wire: Wire, ...messages: Buffer[]): Promise<{ types: string; codes: string[] }> {
+  wire.send(Buffer.concat(messages));
+  let types = "";
+  const codes: string[] = [];
+  for (;;) {
+    const { type, body } = await wire.next();
+    types += type;
+    if (type === "E") codes.push(...readErrorResponse(body).filter((field) => field.type === "C").map(({ value }) => value));
+    if (type === "Z") return { types, codes };
+  }
+}
+
+/** One extended unit that runs the statement with no parameters through the unnamed portal. */
+function run(statement: string): Buffer {
+  return Buffer.concat([buildBind("", statement), buildExecute(""), buildSync()]);
+}
+
+/** Waits until the server shows `count` sessions that wait for a lock. */
+async function waitForLockWaits(trial: PostgresTrial, count: number): Promise<void> {
+  const deadline = performance.now() + 1_000;
+  let waits: string | null | undefined;
+  do {
+    waits = (await trial.query("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'")).rows[0]?.[0];
+    if (waits === String(count)) return;
+    await Bun.sleep(5);
+  } while (performance.now() < deadline);
+  expect(waits).toBe(String(count));
+}
+
+function released(gates: DbGates): (string | undefined)[] {
+  return gates.takeEvents().filter(({ name }) => name === "db.release").map(({ data }) => data.label);
+}
+
+describePostgres("PostgreSQL extended query gates (requires TEAR_POSTGRES)", () => {
+  let host: PostgresHost;
+  const clients: Client[] = [];
+  const wires: Wire[] = [];
+
+  async function open(url: string): Promise<Client> {
+    const client = await connect(url);
+    clients.push(client);
+    return client;
+  }
+
+  async function raw(url: string): Promise<Wire> {
+    const wire = await openWire(url);
+    wires.push(wire);
+    return wire;
+  }
+
+  beforeAll(() => {
+    host = postgresServer({
+      setup: async ({ url }) => {
+        const setup = await connect(url);
+        try {
+          await setup.query("CREATE TABLE accounts (id integer PRIMARY KEY, balance integer NOT NULL)");
+          await setup.query("INSERT INTO accounts VALUES (1, 0)");
+        } finally {
+          await setup.end();
+        }
+      },
+    });
+  });
+
+  afterEach(async () => {
+    for (const wire of wires.splice(0)) wire.destroy();
+    await Promise.all(clients.splice(0).map((client) => client.end()));
+  });
+
+  afterAll(async () => {
+    await host?.close();
+  });
+
+  // Catches: a batch reaches the server before its release
+  test("holds a parameter query until the gates release it", async () => {
+    const trial = await host.trial();
+    const client = await open(trial.url);
+    trial.gates.pause();
+    const updated = client.query("UPDATE accounts SET balance = $1 WHERE id = $2", [5, 1]);
+    void updated.catch(() => {});
+
+    await waitForPending(trial.gates, ["c1: UPDATE accounts"]);
+    await Promise.race([updated, Bun.sleep(50)]);
+    expect((await trial.query("SELECT balance FROM accounts")).rows).toEqual([["0"]]);
+
+    trial.gates.begin(undefined);
+    trial.gates.resume();
+    expect((await updated).rowCount).toBe(1);
+    expect((await trial.query("SELECT balance FROM accounts")).rows).toEqual([["5"]]);
+    expect(released(trial.gates)).toEqual(["c1: UPDATE accounts"]);
+  });
+
+  // Catches: a statement name is forgotten when the unit of its Parse ends
+  test("labels each run of a named statement the same", async () => {
+    const trial = await host.trial();
+    const client = await open(trial.url);
+    const lock = { name: "lock", text: "SELECT balance FROM accounts WHERE id = $1 FOR UPDATE", values: [1] };
+    await client.query(lock);
+    await client.query(lock);
+
+    expect(released(trial.gates)).toEqual(["c1: SELECT accounts FOR UPDATE", "c1: SELECT accounts FOR UPDATE"]);
+  });
+
+  // Catches: label of the wrong prepared statement
+  test("labels an execution with the statement of its portal", async () => {
+    const trial = await host.trial();
+    const client = await open(trial.url);
+    const add = { name: "add", text: "UPDATE accounts SET balance = balance + $1", values: [1] };
+    await client.query(add);
+    await client.query({ name: "read", text: "SELECT balance FROM accounts WHERE id = $1", values: [1] });
+    trial.gates.takeEvents();
+    await client.query(add);
+
+    expect(released(trial.gates)).toEqual(["c1: UPDATE accounts"]);
+  });
+
+  // Catches: a prepare-only batch waits for a choice point
+  test("runs a prepare-only batch while another connection is parked", async () => {
+    const trial = await host.trial();
+    const parked = await open(trial.url);
+    const wire = await raw(trial.url);
+    trial.gates.pause();
+    const updated = parked.query("UPDATE accounts SET balance = 1");
+    void updated.catch(() => {});
+    await waitForPending(trial.gates, ["c1: UPDATE accounts"]);
+
+    const reply = await unit(
+      wire,
+      buildParse("read", "SELECT balance FROM accounts WHERE id = $1"),
+      buildDescribe("S", "read"),
+      buildSync(),
+    );
+
+    // ParseComplete, ParameterDescription, RowDescription, ReadyForQuery
+    expect(reply.types).toBe("1tTZ");
+    expect(released(trial.gates)).toEqual([]);
+    trial.gates.resume();
+    await updated;
+  });
+
+  // Catches: only a Parse in the same unit names the statement that runs
+  test("labels a later unit with a statement prepared in an earlier one", async () => {
+    const trial = await host.trial();
+    const wire = await raw(trial.url);
+    await unit(wire, buildParse("share", "SELECT balance FROM accounts FOR SHARE"), buildSync());
+    expect(released(trial.gates)).toEqual([]);
+
+    expect((await unit(wire, run("share"))).types).toBe("2DCZ");
+    expect(released(trial.gates)).toEqual(["c1: SELECT accounts FOR SHARE"]);
+  });
+
+  // Catches: the SQLSTATE of a batch is lost from db.done
+  test("reports the unique violation of a parameter query to the gates", async () => {
+    const trial = await host.trial();
+    const client = await open(trial.url);
+    await expect(client.query("INSERT INTO accounts VALUES ($1, $2)", [1, 8])).rejects.toMatchObject({ code: "23505" });
+
+    const done = trial.gates.takeEvents().filter(({ name }) => name === "db.done");
+    expect(done.map(({ data }) => data.error)).toEqual(["23505"]);
+  });
+
+  // Catches: an ungated listener refuses or gates an extended batch
+  test("relays a parameter query on the admin URL with no gate", async () => {
+    const trial = await host.trial();
+    const admin = await open(trial.adminUrl);
+    trial.gates.pause();
+
+    expect((await admin.query("SELECT balance FROM accounts WHERE id = $1", [1])).rows).toEqual([{ balance: 0 }]);
+    expect(trial.gates.takeEvents()).toEqual([]);
+  });
+
+  // Catches: connections share one map of statement names
+  test("keeps statement names apart for each connection", async () => {
+    const trial = await host.trial();
+    const first = await raw(trial.url);
+    const second = await raw(trial.url);
+    await unit(first, buildParse("s", "UPDATE accounts SET balance = balance"), buildSync());
+    await unit(second, buildParse("s", "SELECT balance FROM accounts"), buildSync());
+    await unit(first, run("s"));
+
+    expect(released(trial.gates)).toEqual(["c1: UPDATE accounts"]);
+  });
+
+  // Catches: a closed statement or portal keeps its label
+  test("forgets a closed statement and a closed portal", async () => {
+    const trial = await host.trial();
+    const wire = await raw(trial.url);
+    await unit(wire, buildQuery("BEGIN"));
+    await unit(wire, buildParse("s", "SELECT balance FROM accounts"), buildBind("p", "s"), buildSync());
+    await unit(wire, buildClose("S", "s"), buildSync());
+    trial.gates.takeEvents();
+
+    // The server keeps the portal when its statement closes.
+    expect((await unit(wire, buildExecute("p"), buildSync())).types).toBe("DCZ");
+    expect(released(trial.gates)).toEqual(["c1: SELECT accounts"]);
+    await unit(wire, buildClose("P", "p"), buildSync());
+    expect((await unit(wire, buildExecute("p"), buildSync())).codes).toEqual(["34000"]);
+    expect(released(trial.gates)).toEqual(["c1: command"]);
+
+    await unit(wire, buildQuery("ROLLBACK"));
+    trial.gates.takeEvents();
+    expect((await unit(wire, run("s"))).codes).toEqual(["26000"]);
+    expect(released(trial.gates)).toEqual(["c1: command"]);
+  });
+
+  // Catches: a portal takes the text of a Parse that came after its Bind
+  test("keeps the label of a portal when the unnamed statement is replaced", async () => {
+    const trial = await host.trial();
+    const wire = await raw(trial.url);
+    await unit(wire, buildQuery("BEGIN"));
+    await unit(wire, buildParse("", "SELECT balance FROM accounts FOR UPDATE"), buildBind("p", ""), buildSync());
+    await unit(wire, buildParse("", "UPDATE accounts SET balance = 9"), buildSync());
+    trial.gates.takeEvents();
+
+    expect((await unit(wire, buildExecute("p"), buildSync())).types).toBe("DCZ");
+    expect(released(trial.gates)).toEqual(["c1: SELECT accounts FOR UPDATE"]);
+  });
+
+  // Catches: a prepare that waits on a table lock is not a lock wait, so the gates cannot end it
+  test("times out a prepare that waits on a table lock", async () => {
+    const trial = await host.trial();
+    const holder = await open(trial.url);
+    const wire = await raw(trial.url);
+    await holder.query("BEGIN");
+    await holder.query("LOCK TABLE accounts IN ACCESS EXCLUSIVE MODE");
+    trial.gates.takeEvents();
+    const prepare = [buildParse("read", "SELECT balance FROM accounts"), buildDescribe("S", "read"), buildSync()];
+
+    expect((await unit(wire, ...prepare)).codes).toEqual(["57014"]);
+    const timeouts = trial.gates.takeEvents().filter(({ name }) => name === "db.timeout");
+    expect(timeouts.map(({ data }) => data.label)).toEqual(["c2: command"]);
+    await holder.query("COMMIT");
+    expect((await unit(wire, ...prepare)).types).toBe("1tTZ");
+  });
+
+  // Catches: a prepare that waits on a table lock does not end when the holder commits
+  test("ends a waiting prepare after the holder commits", async () => {
+    const trial = await host.trial();
+    const holder = await open(trial.url);
+    const wire = await raw(trial.url);
+    await holder.query("BEGIN");
+    await holder.query("LOCK TABLE accounts IN ACCESS EXCLUSIVE MODE");
+    trial.gates.pause();
+    const committed = holder.query("COMMIT");
+    void committed.catch(() => {});
+    await waitForPending(trial.gates, ["c1: COMMIT"]);
+    let ended = false;
+    const prepared = unit(wire, buildParse("read", "SELECT balance FROM accounts"), buildSync())
+      .finally(() => (ended = true));
+    void prepared.catch(() => {});
+    await waitForLockWaits(trial, 1);
+    expect(ended).toBe(false);
+    trial.gates.takeEvents();
+
+    trial.gates.begin(undefined);
+    trial.gates.resume();
+    expect((await prepared).types).toBe("1Z");
+    await committed;
+    const events = trial.gates.takeEvents().map(({ name, data }) => `${name} ${data.label}`);
+    expect(events).toContain("db.wait c2: command");
+    expect(events.filter((event) => event.startsWith("db.timeout"))).toEqual([]);
+  });
+
+  // Catches: a refused Parse replaces the statement, so its row lock wait looks like a plain read
+  test("times out the statement that the server kept after a refused Parse", async () => {
+    const trial = await host.trial();
+    const holder = await open(trial.url);
+    const wire = await raw(trial.url);
+    await unit(wire, buildParse("s", "UPDATE accounts SET balance = balance + 1"), buildSync());
+    expect((await unit(wire, buildParse("s", "SELECT 1"), buildSync())).codes).toEqual(["42P05"]);
+    await holder.query("BEGIN");
+    await holder.query("UPDATE accounts SET balance = 5");
+    trial.gates.takeEvents();
+
+    expect((await unit(wire, run("s"))).codes).toEqual(["57014"]);
+    const timeouts = trial.gates.takeEvents().filter(({ name }) => name === "db.timeout");
+    expect(timeouts.map(({ data }) => data.label)).toEqual(["c2: UPDATE accounts"]);
+    await holder.query("ROLLBACK");
+  });
+
+  // Catches: a Parse or a Close that the server skipped after an error changes what the proxy knows
+  test("ignores the messages that the server skips after an error", async () => {
+    const trial = await host.trial();
+    const wire = await raw(trial.url);
+    await unit(wire, buildParse("s", "SELECT balance FROM accounts"), buildSync());
+    const refused = await unit(
+      wire,
+      buildParse("s", "SELECT 1"),
+      buildClose("S", "s"),
+      buildParse("t", "SELECT 2"),
+      buildSync(),
+    );
+    expect(refused.codes).toEqual(["42P05"]);
+    trial.gates.takeEvents();
+
+    expect((await unit(wire, run("t"))).codes).toEqual(["26000"]);
+    expect(released(trial.gates)).toEqual(["c1: command"]);
+    expect((await unit(wire, run("s"))).types).toBe("2DCZ");
+    expect(released(trial.gates)).toEqual(["c1: SELECT accounts"]);
+  });
+
+  // Catches: a Bind that the server refused changes what the proxy knows of the portal
+  test("keeps the portal that the server kept after a refused Bind", async () => {
+    const trial = await host.trial();
+    const wire = await raw(trial.url);
+    await unit(wire, buildQuery("BEGIN"));
+    await unit(wire, buildParse("u", "UPDATE accounts SET balance = 7"), buildBind("p", "u"), buildSync());
+    await unit(wire, buildParse("r", "SELECT balance FROM accounts"), buildSync());
+    await unit(wire, buildQuery("SAVEPOINT before_bind"));
+    expect((await unit(wire, buildBind("p", "r"), buildSync())).codes).toEqual(["42P03"]);
+    await unit(wire, buildQuery("ROLLBACK TO SAVEPOINT before_bind"));
+    trial.gates.takeEvents();
+
+    expect((await unit(wire, buildExecute("p"), buildSync())).types).toBe("CZ");
+    expect(released(trial.gates)).toEqual(["c1: UPDATE accounts"]);
+  });
+
+  // Catches: the label is read before the server confirmed the Parse of the unit in front
+  test("labels a pipelined execution with the statement of the unit in front", async () => {
+    const trial = await host.trial();
+    const wire = await raw(trial.url);
+    const first = await unit(wire, buildParse("v", "SELECT balance FROM accounts FOR SHARE"), buildSync(), run("v"));
+    const second = await unit(wire);
+
+    expect([first.types, second.types]).toEqual(["1Z", "2DCZ"]);
+    expect(released(trial.gates)).toEqual(["c1: SELECT accounts FOR SHARE"]);
+  });
+
+  // Catches: a batch with two Execute messages is labelled with one of them
+  test("labels a batch with each executed statement in order", async () => {
+    const trial = await host.trial();
+    const wire = await raw(trial.url);
+    const reply = await unit(
+      wire,
+      buildParse("u", "UPDATE accounts SET balance = 1 -- first"),
+      buildParse("r", "SELECT balance FROM accounts"),
+      buildBind("a", "u"),
+      buildExecute("a"),
+      buildBind("b", "r"),
+      buildExecute("b"),
+      buildSync(),
+    );
+
+    expect(reply.types).toBe("112C2DCZ");
+    expect(released(trial.gates)).toEqual(["c1: UPDATE accounts; SELECT accounts"]);
+  });
+});
+
 /** A PostgreSQL peer whose replies the test controls at each unit boundary. */
 async function withPeer(
   run: (client: Wire, peer: Wire, socket: net.Socket, gates: DbGates) => Promise<void>,
+  lockWaits: { readonly waiting: () => boolean; readonly interrupted: (serverId: string) => void } = {
+    waiting: () => false,
+    interrupted: () => {},
+  },
 ): Promise<void> {
   const dir = mkdtempSync(join(process.env["TMPDIR"] || "/tmp", "peer-"));
   const socketPath = join(dir, "pg.sock");
@@ -302,8 +672,11 @@ async function withPeer(
       probe: {
         track: async () => {},
         untrack: async () => {},
-        snapshot: async () => ({ waiting: new Set(), edges: [] }),
-        interrupt: async () => "sent",
+        snapshot: async () => ({ waiting: new Set(lockWaits.waiting() ? ["4321"] : []), edges: [] }),
+        interrupt: async (serverId) => {
+          lockWaits.interrupted(serverId);
+          return "sent";
+        },
         close: () => {},
       },
     });
@@ -482,4 +855,113 @@ describe("PostgreSQL query relay against a scripted peer", () => {
       expect((await gates.settle()).settled).toBe(true);
     });
   }, 10_000);
+});
+
+const EXTENDED = [buildParse("", "SELECT 2"), buildBind("", ""), buildExecute(""), buildSync()];
+
+async function readPeerTypes(peer: Wire, count: number): Promise<string> {
+  let types = "";
+  for (let i = 0; i < count; i++) types += (await peer.next()).type;
+  return types;
+}
+
+describe("PostgreSQL extended relay against a scripted peer", () => {
+  // Catches: a unit is submitted before its Sync
+  test("submits an extended unit only after its Sync", async () => {
+    await withPeer(async (client, peer, _socket, gates) => {
+      client.send(Buffer.concat(EXTENDED.slice(0, 3)));
+      await Bun.sleep(30);
+      expect(gates.takeEvents()).toEqual([]);
+
+      client.send(EXTENDED[3]);
+      expect(await readPeerTypes(peer, 4)).toBe("PBES");
+      expect(gates.takeEvents().map(({ name, data }) => [name, data.sql])).toEqual([["db.release", "SELECT 2"]]);
+    });
+  });
+
+  // Catches: a later unit reaches the server before the ReadyForQuery of the current one
+  test("buffers a second extended unit until the first one ends", async () => {
+    await withPeer(async (client, peer, _socket, gates) => {
+      client.send(Buffer.concat([...EXTENDED, run("")]));
+      expect(await readPeerTypes(peer, 4)).toBe("PBES");
+      gates.pause();
+      await Bun.sleep(30);
+      expect((await gates.settle()).pendingIo).toEqual(["c1: SELECT"]);
+      expect(gates.takeEvents().map(({ name }) => name)).toEqual(["db.release"]);
+
+      peer.send(Buffer.concat([COMMAND_COMPLETE, buildReadyForQuery("I")]));
+      expect((await client.next()).type).toBe("C");
+      expect((await client.next()).type).toBe("Z");
+      gates.resume();
+      expect(await readPeerTypes(peer, 3)).toBe("BES");
+    });
+  });
+
+  // Catches: a unit with an unknown portal is never a timeout candidate
+  test("lets the gates time out a unit with an unknown portal", async () => {
+    let waiting = false;
+    const interrupted: string[] = [];
+    await withPeer(async (client, peer, _socket, gates) => {
+      client.send(Buffer.concat([buildExecute("never_bound"), buildSync()]));
+      expect(await readPeerTypes(peer, 2)).toBe("ES");
+      waiting = true;
+      const deadline = performance.now() + 1_000;
+      while (interrupted.length === 0 && performance.now() < deadline) await Bun.sleep(2);
+      waiting = false;
+      expect(interrupted).toEqual(["4321"]);
+      peer.send(Buffer.concat([
+        buildErrorResponse({ severity: "ERROR", code: "57014", message: "canceled" }),
+        buildReadyForQuery("I"),
+      ]));
+      expect((await client.next()).type).toBe("E");
+      expect((await client.next()).type).toBe("Z");
+      expect(gates.takeEvents().filter(({ name }) => name !== "db.wait").map(({ name, data }) => [name, data.label]))
+        .toEqual([["db.release", "c1: command"], ["db.timeout", "c1: command"], ["db.done", "c1: command"]]);
+    }, { waiting: () => waiting, interrupted: (serverId) => interrupted.push(serverId) });
+  });
+
+  // Catches: a simple Query overtakes the unsent part of an extended batch
+  test("refuses a simple Query inside an extended batch", async () => {
+    await withPeer(async (client, peer) => {
+      client.send(Buffer.concat([EXTENDED[0], buildQuery("SELECT 3")]));
+      const { type, body } = await client.next();
+      expect(type).toBe("E");
+      expect(readErrorResponse(body)).toContainEqual({ type: "C", value: "0A000" });
+      expect(readErrorResponse(body).find((field) => field.type === "M")?.value).toStartWith("tear: ");
+      expect(await client.nextOrClose()).toBeNull();
+      expect(await peer.nextOrClose()).toBeNull();
+    });
+  });
+
+  // Catches: a FATAL is appended inside a partial backend message
+  test("closes with no FATAL when the client errs inside a backend message", async () => {
+    await withPeer(async (client, peer) => {
+      client.send(buildQuery("SELECT 2"));
+      expect(await readPeerQuery(peer)).toBe("SELECT 2");
+      const partial = Buffer.alloc(100, "x");
+      partial[0] = "D".charCodeAt(0);
+      partial.writeInt32BE(1_000, 1);
+      peer.send(partial);
+      expect(await client.bytes(partial.length)).toEqual(partial);
+
+      client.send(Buffer.from("5100000003", "hex"));
+      expect((await client.remainder()).toString("latin1")).toBe("");
+    });
+  });
+
+  // Catches: the FATAL is dropped although the client got no part of the held message
+  test("sends the FATAL while the proxy holds a partial ErrorResponse", async () => {
+    await withPeer(async (client, peer) => {
+      client.send(buildQuery("SELECT 2"));
+      expect(await readPeerQuery(peer)).toBe("SELECT 2");
+      const error = buildErrorResponse({ severity: "ERROR", code: "23505", message: "held" });
+      peer.send(error.subarray(0, 8));
+      await Bun.sleep(30);
+
+      client.send(Buffer.from("5100000003", "hex"));
+      const { type, body } = await client.next();
+      expect(type).toBe("E");
+      expect(readErrorResponse(body)).toContainEqual({ type: "C", value: "08P01" });
+    });
+  });
 });

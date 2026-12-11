@@ -14,6 +14,8 @@ describePostgres("PostgreSQL trial reset (requires TEAR_POSTGRES)", () => {
   let root: string | undefined;
   let server: PostgresServer;
   let target: PostgresServerTarget;
+  /** The server reads this at each reset. A short wait keeps the refusal tests fast. */
+  let templateWaitMs: number | undefined = TEMPLATE_WAIT_MS;
 
   async function withClient<T>(
     database: string,
@@ -30,7 +32,12 @@ describePostgres("PostgreSQL trial reset (requires TEAR_POSTGRES)", () => {
 
   beforeAll(async () => {
     root = mkdtempSync("/tmp/tear-pg16-");
-    server = new PostgresServer({ root, templateWaitMs: TEMPLATE_WAIT_MS });
+    server = new PostgresServer({
+      root,
+      get templateWaitMs() {
+        return templateWaitMs;
+      },
+    });
     target = await server.start();
     console.info(`Owned PostgreSQL PID ${target.pid}, directory ${target.directory}`);
     await server.createAppRole(APP);
@@ -103,13 +110,19 @@ describePostgres("PostgreSQL trial reset (requires TEAR_POSTGRES)", () => {
   // Catches: reset refuses while a disconnected setup backend removes its temporary tables
   test("resets after setup closes a session with 300 temporary tables", async () => {
     const ddl = Array.from({ length: 300 }, (_, i) => `CREATE TEMP TABLE setup_${i} (id integer)`).join(";\n");
-    for (let attempt = 0; attempt < 10; attempt++) {
-      await withClient(TEMPLATE, (template) => template.query(ddl));
-      await server.resetDatabase(TRIAL, APP);
-      await withClient(TRIAL, async (client) => {
-        const [items] = await client.query("SELECT id FROM items");
-        expect(items?.rows).toEqual([["7"]]);
-      });
+    // The production budget: under load the backend can need more than the short fixture wait.
+    templateWaitMs = undefined;
+    try {
+      for (let attempt = 0; attempt < 10; attempt++) {
+        await withClient(TEMPLATE, (template) => template.query(ddl));
+        await server.resetDatabase(TRIAL, APP);
+        await withClient(TRIAL, async (client) => {
+          const [items] = await client.query("SELECT id FROM items");
+          expect(items?.rows).toEqual([["7"]]);
+        });
+      }
+    } finally {
+      templateWaitMs = TEMPLATE_WAIT_MS;
     }
   }, 30_000);
 

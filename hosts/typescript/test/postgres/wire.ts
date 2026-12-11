@@ -69,6 +69,24 @@ export class Wire {
     return message;
   }
 
+  /** The next `size` bytes, whatever message they are part of. */
+  async bytes(size: number): Promise<Buffer> {
+    const bytes = await this.read(size);
+    if (bytes === null) throw new Error("Wire: connection closed");
+    return bytes;
+  }
+
+  /** All bytes that arrive before the connection closes. */
+  async remainder(): Promise<Buffer> {
+    const parts = [this.pending];
+    this.pending = Buffer.alloc(0);
+    for (;;) {
+      const chunk = await this.chunks.next();
+      if (chunk.done) return Buffer.concat(parts);
+      parts.push(chunk.value);
+    }
+  }
+
   destroy(): void {
     this.socket.destroy();
   }

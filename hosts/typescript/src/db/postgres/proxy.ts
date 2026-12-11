@@ -2,7 +2,8 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import net from "node:net";
 import { raw } from "../../system/raw.ts";
 import type { DbGates } from "../gates.ts";
-import type { GatedConnection, StatementHandle } from "../types.ts";
+import type { GatedConnection, StatementHandle, Submission } from "../types.ts";
+import { ExtendedBatches, type BatchChange, type ExtendedUnit } from "./extended.ts";
 import type { ScopedLockProbe } from "./probe.ts";
 import {
   MessageFramer,
@@ -113,13 +114,18 @@ export type PostgresProxyBinding =
   | { readonly gates: DbGates; readonly probe: ScopedLockProbe }
   | { readonly gates?: undefined; readonly probe?: Pick<ScopedLockProbe, "track" | "untrack"> };
 
-interface QueuedQuery {
+/** A unit that waits for its turn: a batch with its steps, or a simple `Query`. */
+interface QueuedUnit {
   readonly message: Buffer;
-  readonly sql?: string;
+  readonly steps?: ExtendedUnit["steps"];
+  /** What the gates get for a `Query`. Absent on an ungated listener. */
+  readonly query?: Pick<Submission, "sql" | "gated">;
 }
 
 interface QueryUnit {
   sent: boolean;
+  /** The changes of its batch that the server did not confirm yet, in message order. */
+  readonly changes: BatchChange[];
   handle?: StatementHandle;
   error?: string;
 }
@@ -147,7 +153,10 @@ class RelayConnection {
   private readonly backend = new MessageFramer();
   private readonly frontendMessage = new WholeMessage();
   private readonly backendMessage = new WholeMessage();
-  private readonly queued: QueuedQuery[] = [];
+  private readonly queued: QueuedUnit[] = [];
+  private readonly batches = new ExtendedBatches();
+  /** Whether the client got only a part of the last backend message. */
+  private partialReply = false;
   private readonly client: net.Socket;
   private readonly options: PostgresProxyOptions;
   private readonly passwordDigest: Buffer;
@@ -215,6 +224,7 @@ class RelayConnection {
       phase.unit?.handle?.done(phase.unit.error ?? "08006");
     }
     this.queued.length = 0;
+    this.batches.clear();
     raw.clearTimeout(this.startupDeadline);
     if (this.tracked !== undefined) {
       this.leaving(this.binding.probe!.untrack(this.tracked));
@@ -232,6 +242,11 @@ class RelayConnection {
 
   private fatal(code: string, message: string): void {
     if (this.phase.kind === "closed") return;
+    // Inside a backend message the client would read the FATAL as part of that message.
+    if (this.partialReply) {
+      this.destroy();
+      return;
+    }
     this.client.write(buildErrorResponse({ severity: "FATAL", code, message: "tear: " + message }));
     this.finish();
   }
@@ -328,14 +343,41 @@ class RelayConnection {
       case "Q": {
         const message = this.frontendMessage.push(span);
         if (message === undefined) break;
-        const sql = this.binding.gates === undefined ? undefined : readQuery(message.subarray(5));
-        this.queued.push({ message, sql });
-        this.sendNext();
+        if (this.batches.open) {
+          this.fatal("0A000", "a simple Query inside an extended batch is not supported; send Sync first");
+          break;
+        }
+        let query: QueuedUnit["query"];
+        if (this.binding.gates !== undefined) {
+          const sql = readQuery(message.subarray(5));
+          query = { sql, gated: splitStatements(sql).length > 0 };
+        }
+        this.enqueue({ message, query });
+        break;
+      }
+      case "P":
+      case "B":
+      case "D":
+      case "E":
+      case "C": {
+        const message = this.frontendMessage.push(span);
+        if (message !== undefined) this.batches.add(span.type, message);
+        break;
+      }
+      case "S": {
+        const sync = this.frontendMessage.push(span);
+        if (sync === undefined) break;
+        this.enqueue(this.batches.end(sync));
         break;
       }
       default:
-        this.fatal("0A000", "only simple Query and Terminate messages are supported");
+        this.fatal("0A000", "only Query, Parse, Bind, Describe, Execute, Close, Sync and Terminate messages are supported");
     }
+  }
+
+  private enqueue(unit: QueuedUnit): void {
+    this.queued.push(unit);
+    this.sendNext();
   }
 
   private openUpstream(packet: Buffer): void {
@@ -353,22 +395,24 @@ class RelayConnection {
   private sendNext(): void {
     const phase = this.phase;
     if (phase.kind !== "relay" || !phase.ready || phase.unit !== undefined) return;
-    const query = this.queued.shift();
-    if (query === undefined) return;
-    const { message, sql } = query;
+    const next = this.queued.shift();
+    if (next === undefined) return;
+    const { message, steps, query } = next;
 
-    const unit: QueryUnit = { sent: false };
+    const changes = steps?.filter((step): step is BatchChange => step.type !== "E") ?? [];
+    const unit: QueryUnit = { sent: false, changes };
     const send = () => {
       unit.sent = true;
       phase.upstream.write(message);
     };
     phase.unit = unit;
-    if (phase.gated === undefined || sql === undefined) {
+    // No unit is in flight now, so the batch is read against what the server holds.
+    const submission = steps === undefined ? query : this.batches.submission(steps);
+    if (phase.gated === undefined || submission === undefined) {
       send();
     } else {
       unit.handle = phase.gated.submit({
-        sql,
-        gated: splitStatements(sql).length > 0,
+        ...submission,
         send,
         fail: () => {
           if (this.phase === phase) this.destroy();
@@ -381,6 +425,7 @@ class RelayConnection {
     if (this.phase.kind === "closed") return;
     const writes: Buffer[] = [];
     let close = false;
+    let partial = this.partialReply;
     const starting = this.phase.kind === "upstream-startup";
     try {
       for (const span of this.backend.push(chunk)) {
@@ -405,6 +450,9 @@ class RelayConnection {
           default:
             if (span.header !== undefined) writes.push(span.header);
             if (span.body.length > 0) writes.push(span.body);
+            partial = !span.end;
+            // ParseComplete, BindComplete and CloseComplete confirm the changes in order.
+            if (span.end && (span.type === "1" || span.type === "2" || span.type === "3")) this.confirmChange();
         }
         if (close) break;
       }
@@ -412,8 +460,14 @@ class RelayConnection {
       // The upstream stream might already end in a partial frame. Close without injecting bytes.
       close = true;
     }
+    this.partialReply = partial;
     if (!close && starting && this.serverId !== undefined && this.binding.probe !== undefined) this.register(writes);
     else this.deliver(writes, close);
+  }
+
+  private confirmChange(): void {
+    const change = this.phase.kind === "relay" ? this.phase.unit?.changes.shift() : undefined;
+    if (change !== undefined) this.batches.commit(change);
   }
 
   /** Holds the first ReadyForQuery, and each queued unit, until the probe watches the backend. */

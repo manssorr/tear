@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { Client } from "pg";
 import { connectPostgres, type PostgresClient } from "../../src/db/postgres/client.ts";
 import {
-  buildParse,
+  buildFlush,
   buildPasswordMessage,
   buildQuery,
   buildStartupMessage,
@@ -355,12 +355,12 @@ describePostgres("PostgreSQL ungated relay (requires TEAR_POSTGRES)", () => {
     expect(await fatal(client, "0A000")).toContain("tear:");
   });
 
-  // Catches: Parse is silently forwarded or dropped while extended units are unsupported
-  test("refuses an extended message with a tear message", async () => {
+  // Catches: Flush is silently forwarded or dropped while it is unsupported
+  test("refuses a Flush message with a tear message", async () => {
     const client = await openWire();
     client.send(startup());
     await login(client);
-    client.send(buildParse("", "SELECT 1"));
+    client.send(buildFlush());
     expect(await fatal(client, "0A000")).toContain("tear:");
   });
 
