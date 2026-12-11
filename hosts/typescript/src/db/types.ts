@@ -40,8 +40,9 @@ export interface LockProbe {
    * Ends the statement running on server connection `serverId` the way a lock-wait timeout would:
    * the statement is rolled back, the transaction and connection stay open. The statement's
    * submitter then sees `timedOut()` true and reports the driver's lock-wait-timeout error.
+   * A probe may resolve with whether it sent the cancel. A rejection fails the trial.
    */
-  interrupt(serverId: string): Promise<void>;
+  interrupt(serverId: string): Promise<void | "sent" | "not sent">;
   /** Releases the probe's own resources (its monitor connection). Best effort, never throws. */
   close(): void;
 }
