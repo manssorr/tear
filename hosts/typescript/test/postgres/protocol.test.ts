@@ -235,3 +235,13 @@ test("truncated or oversized query result messages raise ProtocolError", () => {
   expect(() => pg.readCommandComplete(hex("53"))).toThrow(pg.ProtocolError);
   expect(() => pg.readAuthentication(hex("0000"))).toThrow(pg.ProtocolError);
 });
+
+test("query result text is strict UTF-8", () => {
+  // Catches: replacing bad bytes with U+FFFD, or dropping a leading byte order mark.
+  expect(pg.readDataRow(hex("0001 00000004 efbbbf61"))).toEqual(["\ufeffa"]);
+  expect(() => pg.readDataRow(hex("0001 00000001 e9"))).toThrow(pg.ProtocolError);
+  const field = "0001 e900 00000000 0000 00000019 ffff ffffffff 0000";
+  expect(() => pg.readRowDescription(hex(field))).toThrow(pg.ProtocolError);
+  const status = pg.buildParameterStatus("client_encoding", "UTF8");
+  expect(pg.readParameterStatus(status.subarray(5))).toEqual(["client_encoding", "UTF8"]);
+});

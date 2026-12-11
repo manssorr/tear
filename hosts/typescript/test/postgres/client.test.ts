@@ -128,6 +128,36 @@ describePostgres("PostgreSQL client against an owned server (requires TEAR_POSTG
     expect(wrong).toBe(-1);
   });
 
+  // Catches: the session takes its client_encoding from a database or role default
+  test("asks for UTF8 whatever the database default is", async () => {
+    await client.query("CREATE DATABASE latin_default");
+    await client.query("ALTER DATABASE latin_default SET client_encoding = 'LATIN1'");
+    const opened = await connectPostgres({ socketPath: target.socketPath, user: target.user, database: "latin_default" });
+    clients.push(opened);
+    expect((await opened.query("SELECT chr(233)"))[0]!.rows).toEqual([["\u00e9"]]);
+  });
+
+  // Catches: the server changes client_encoding and later text is read or sent in the wrong one
+  test.each(["SET client_encoding = 'LATIN1'", "SELECT set_config('client_encoding', 'SQL_ASCII', false)"])(
+    "fails the connection after %s",
+    async (sql) => {
+      const switched = await connect();
+      await expect(switched.query(sql)).rejects.toThrow(/client_encoding.*UTF8 only/);
+      await expect(switched.query("SELECT 1")).rejects.toThrow(/client_encoding/);
+    },
+  );
+
+  // Catches: bytes in another encoding decode to U+FFFD when the server reports no change
+  test.each([
+    ["a value", "SELECT chr(233)"],
+    ["a column name", 'SELECT 1 AS "\u00e9"'],
+    ["an error message", 'SELECT * FROM "\u00e9"'],
+  ])("rejects %s that is not UTF-8 after a switch inside one batch", async (_, sql) => {
+    const switched = await connect();
+    const batch = "SET client_encoding = 'LATIN1'; " + sql + "; SET client_encoding = 'UTF8'";
+    await expect(switched.query(batch)).rejects.toThrow(/invalid UTF-8.*UTF8 only/);
+  });
+
   // Catches: a quote character or a backslash ends an identifier or a literal early
   test("keeps quotes safe in identifiers and literals", async () => {
     const name = 'a "quoted" \\ name';

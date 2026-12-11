@@ -2,9 +2,11 @@
  * A minimal PostgreSQL client over a Unix socket, for tear's own admin and monitor sessions. It
  * speaks the simple protocol only, with trust authentication. It is not a driver for users.
  */
+import { isUtf8 } from "node:buffer";
 import net from "node:net";
 import {
   MessageFramer,
+  ProtocolError,
   buildQuery,
   buildStartupMessage,
   buildTerminate,
@@ -12,6 +14,7 @@ import {
   readCommandComplete,
   readDataRow,
   readErrorResponse,
+  readParameterStatus,
   readRowDescription,
 } from "./protocol.ts";
 
@@ -27,6 +30,8 @@ export class PostgresServerError extends Error {
 }
 
 function serverError(body: Buffer): PostgresServerError {
+  // The codec reads any bytes here, so the check is this client's own.
+  if (!isUtf8(body)) throw new ProtocolError("invalid UTF-8 in ErrorResponse; client_encoding must be UTF8 only");
   const fields = new Map(readErrorResponse(body).map((field) => [field.type, field.value]));
   return new PostgresServerError(fields.get("C") ?? "", fields.get("M") ?? "");
 }
@@ -47,7 +52,13 @@ export interface PostgresResult {
   readonly command: string;
 }
 
-/** COPY is not supported: it fails the connection. */
+/**
+ * COPY is not supported: it fails the connection.
+ *
+ * UTF-8 only: callers keep client_encoding at UTF8. A change that the server reports, or text that
+ * is not UTF-8, fails the connection. A switch and a switch back inside one text is not reported,
+ * so bytes that another encoding shares with valid UTF-8 pass unseen.
+ */
 export interface PostgresClient {
   /** One result for each statement in the text. Calls run one at a time, in call order. */
   query(sql: string): Promise<PostgresResult[]>;
@@ -148,9 +159,15 @@ class Connection {
         else exchanging?.reject(failure);
         return;
       }
-      // NoticeResponse, ParameterStatus and NotificationResponse can arrive at any time.
+      case "S": {
+        const [name, value] = readParameterStatus(body);
+        if (name === "client_encoding" && value !== "UTF8") {
+          this.die("the server changed client_encoding to " + value + "; this client reads and writes UTF8 only");
+        }
+        return;
+      }
+      // NoticeResponse and NotificationResponse can arrive at any time.
       case "N":
-      case "S":
       case "A":
         return;
       default:
@@ -161,7 +178,11 @@ class Connection {
 
 export async function connectPostgres(options: PostgresConnectOptions): Promise<PostgresClient> {
   // Invalid input throws here, before there is a socket or a listener to leave behind.
-  const startup = buildStartupMessage([["user", options.user], ["database", options.database]]);
+  const startup = buildStartupMessage([
+    ["user", options.user],
+    ["database", options.database],
+    ["client_encoding", "UTF8"],
+  ]);
   const connection = new Connection(options.socketPath);
   const abort = () => connection.die("connect was aborted", options.signal?.reason);
   options.signal?.addEventListener("abort", abort);

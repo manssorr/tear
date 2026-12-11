@@ -1,4 +1,5 @@
 /** PostgreSQL 3.0 wire bytes and UTF-8 strings. The caller supplies chunks and owns all I/O. */
+import { isUtf8 } from "node:buffer";
 
 const CANCEL_REQUEST = 80877102;
 const SSL_REQUEST = 80877103;
@@ -41,6 +42,12 @@ function cstringEnd(bytes: Buffer, start: number): number {
 function readCString(bytes: Buffer, start = 0): { readonly value: string; readonly end: number } {
   const end = cstringEnd(bytes, start);
   return { value: bytes.toString("utf8", start, end - 1), end };
+}
+
+/** Result text is strict: a byte that is not UTF-8 throws and is never replaced. */
+function resultText(bytes: Buffer, message: string): string {
+  if (!isUtf8(bytes)) throw new ProtocolError("invalid UTF-8 in " + message + "; client_encoding must be UTF8 only");
+  return bytes.toString("utf8");
 }
 
 function cstring(value: string): Buffer {
@@ -230,6 +237,11 @@ export function buildNegotiateProtocolVersion(minor: number, unrecognizedOptions
   return buildMessage("v", [int32(version), int32(unrecognizedOptions.length), ...unrecognizedOptions.map(cstring)]);
 }
 
+export function readParameterStatus(body: Buffer): readonly [name: string, value: string] {
+  const name = readCString(body);
+  return [name.value, readFinalCString(body, "ParameterStatus", name.end)];
+}
+
 export function readBackendKeyData(body: Buffer): BackendKey {
   requireSize(body, 8, "BackendKeyData");
   return readKey(body);
@@ -265,9 +277,9 @@ export function readRowDescription(body: Buffer): string[] {
   const names: string[] = [];
   let offset = 2;
   for (let left = body.readUInt16BE(0); left > 0; left--) {
-    const name = readCString(body, offset);
-    names.push(name.value);
-    offset = name.end + FIELD_BYTES;
+    const end = cstringEnd(body, offset);
+    names.push(resultText(body.subarray(offset, end - 1), "RowDescription"));
+    offset = end + FIELD_BYTES;
   }
   requireSize(body, offset, "RowDescription");
   return names;
@@ -287,7 +299,7 @@ export function readDataRow(body: Buffer): (string | null)[] {
       continue;
     }
     if (length < 0 || offset + length > body.length) throw new ProtocolError("invalid DataRow value length");
-    values.push(body.toString("utf8", offset, offset + length));
+    values.push(resultText(body.subarray(offset, offset + length), "DataRow"));
     offset += length;
   }
   requireSize(body, offset, "DataRow");
