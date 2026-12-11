@@ -54,6 +54,12 @@ const SOCKET_PATH_LIMIT = 100;
 // One app connection per actor, plus the monitor, admin and observation sessions. Three slots stay
 // reserved for superusers, so the app role gets at most 61.
 const MAX_CONNECTIONS = 64;
+/**
+ * Ring 3: PostgreSQL looks for a deadlock on a wall-clock timer, this long after a statement starts
+ * to wait. `DbGatesOptions.lockSettleMs` holds each release until the earlier waiters have run that
+ * check, so `postgresServer()` sets and bounds it from this value.
+ */
+export const POSTGRES_DEADLOCK_TIMEOUT_MS = 20;
 const REFUSED_SETTINGS = new Set([
   // Wall-clock timers: the schedule decides each lock timeout.
   "lock_timeout",
@@ -314,8 +320,7 @@ idle_session_timeout = 0
 timezone = 'UTC'
 max_connections = ${MAX_CONNECTIONS}
 max_wal_senders = 0
-# Ring 3: the lock settle window must let this check run before another unit can close a cycle.
-deadlock_timeout = '20ms'
+deadlock_timeout = '${POSTGRES_DEADLOCK_TIMEOUT_MS}ms'
 `);
 
       const fd = openSync(log, "w", 0o600);

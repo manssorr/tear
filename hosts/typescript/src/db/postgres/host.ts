@@ -10,12 +10,18 @@
 import { randomBytes } from "node:crypto";
 import { declareExtraProcesses } from "../../processes.ts";
 import { raw } from "../../system/raw.ts";
-import { DbGates, defaultIoDeadlineMs, type DbGatesOptions } from "../gates.ts";
+import { DbGates, DEFAULT_DEADLOCK_GRACE_MS, defaultIoDeadlineMs, type DbGatesOptions } from "../gates.ts";
 import { connectPostgres, type PostgresClient, type PostgresResult } from "./client.ts";
 import { scopedLockProbe, type ScopedLockProbe } from "./probe.ts";
 import { PostgresProxyListener } from "./proxy.ts";
 import { postgresDialect } from "./sql.ts";
-import { checkPostgresArgs, POSTGRES_TEMPLATE_DATABASE, PostgresServer, type PostgresServerTarget } from "./server.ts";
+import {
+  checkPostgresArgs,
+  POSTGRES_DEADLOCK_TIMEOUT_MS,
+  POSTGRES_TEMPLATE_DATABASE,
+  PostgresServer,
+  type PostgresServerTarget,
+} from "./server.ts";
 
 /** What the setup callback is given: an ungated way into the template database. */
 export interface PostgresTrialTarget {
@@ -36,7 +42,11 @@ export interface PostgresHostOptions {
   readonly database?: string;
   /** The role the app logs in as (default `app`). */
   readonly user?: string;
-  /** Gate options shared by every trial (a trial may add its own). */
+  /**
+   * Gate options shared by every trial (a trial may add its own). Here `quietWindowMs` defaults to
+   * 50 and `lockSettleMs` to 100. `lockSettleMs` must be at least 60, and `deadlockGraceMs` more
+   * than the server's `deadlock_timeout` of 20 ms.
+   */
   readonly gates?: DbGatesOptions;
   /** Path to `postgres`, with `initdb` beside it. Defaults to `TEAR_POSTGRES`. */
   readonly binary?: string;
@@ -74,6 +84,42 @@ const DEFAULT_DATABASE = "app";
 const DEFAULT_USER = "app";
 /** `quietWindowMs` for a wire proxy: see the option in `DbGatesOptions`. */
 const DEFAULT_QUIET_WINDOW_MS = 50;
+/**
+ * `lockSettleMs` for PostgreSQL: see the option in `DbGatesOptions`. Ring 3: the server looks for a
+ * deadlock on a wall-clock timer, `deadlock_timeout` after a statement starts to wait. A release
+ * that waits much longer than that lets each earlier waiter finish its check first, so the
+ * statement that closes a cycle is the victim on each run. A lone waiter is also not timed out for
+ * that long, so that the statement that closes its cycle can still arrive.
+ */
+const DEFAULT_LOCK_SETTLE_MS = 100;
+/** Three times `deadlock_timeout` leaves room for a late check; 30 ms is the least that passed. */
+const MIN_LOCK_SETTLE_MS = Math.max(3 * POSTGRES_DEADLOCK_TIMEOUT_MS, 30);
+
+/** The gate options of a trial: the PostgreSQL defaults under the user's, checked. */
+function postgresGatesOptions(options: DbGatesOptions): DbGatesOptions {
+  const lockSettleMs = options.lockSettleMs ?? DEFAULT_LOCK_SETTLE_MS;
+  if (!Number.isFinite(lockSettleMs) || lockSettleMs < MIN_LOCK_SETTLE_MS) {
+    throw new Error(
+      `tear: gates.lockSettleMs must be a finite number of at least ${MIN_LOCK_SETTLE_MS} ms for ` +
+        `deadlock_timeout = ${POSTGRES_DEADLOCK_TIMEOUT_MS} ms, not ${lockSettleMs}`,
+    );
+  }
+  const grace = options.deadlockGraceMs ?? DEFAULT_DEADLOCK_GRACE_MS;
+  // The server must break a deadlock before the gates may treat the wait as stuck.
+  if (!(grace > POSTGRES_DEADLOCK_TIMEOUT_MS)) {
+    throw new Error(
+      `tear: gates.deadlockGraceMs must be more than deadlock_timeout (${POSTGRES_DEADLOCK_TIMEOUT_MS} ms), not ${grace}`,
+    );
+  }
+  return {
+    ...options,
+    lockSettleMs,
+    quietWindowMs: options.quietWindowMs ?? DEFAULT_QUIET_WINDOW_MS,
+    // The shared default is a wait for MySQL's victim weights. PostgreSQL has no such weights.
+    weightSettleMs: options.weightSettleMs ?? 0,
+    dialect: postgresDialect,
+  };
+}
 
 interface Running {
   readonly server: PostgresServer;
@@ -106,6 +152,7 @@ export class PostgresHost {
 
   constructor(options: PostgresHostOptions = {}) {
     checkPostgresArgs(options.postgresArgs ?? []);
+    postgresGatesOptions(options.gates ?? {});
     this.options = options;
     this.database = options.database ?? DEFAULT_DATABASE;
     this.user = options.user ?? DEFAULT_USER;
@@ -122,20 +169,15 @@ export class PostgresHost {
   }
 
   private async openTrial(options: PostgresTrialOptions): Promise<PostgresTrial> {
+    // Before anything else: bad options must not close the previous trial.
+    const gatesOptions = postgresGatesOptions({ ...this.options.gates, ...options.gates });
     const running = await this.start();
     await this.current?.close();
     await running.server.resetDatabase(this.database, this.user);
     // The reset saw no session on the template. Setup is over, so none can come after this.
     await running.template.endTrial();
 
-    const gatesOptions = { ...this.options.gates, ...options.gates };
-    const gates = new DbGates({
-      ...gatesOptions,
-      quietWindowMs: gatesOptions.quietWindowMs ?? DEFAULT_QUIET_WINDOW_MS,
-      // The shared default is a wait for MySQL's victim weights. PostgreSQL has no such weights.
-      weightSettleMs: gatesOptions.weightSettleMs ?? 0,
-      dialect: postgresDialect,
-    });
+    const gates = new DbGates(gatesOptions);
     const deadlineMs = gatesOptions.ioDeadlineMs ?? defaultIoDeadlineMs(process.env);
     const probe = scopedLockProbe({
       socketPath: running.target.socketPath,
